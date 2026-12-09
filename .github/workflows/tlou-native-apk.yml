@@ -177,15 +177,15 @@ jobs:
         run: bash android/bionic/package_apk.sh
       - name: Verify APK payload and native dependency closure
         if: ${{ !contains(github.event.head_commit.message, '[native-only]') }}
-        run: python3 android/bionic/check_tools_apk.py out/release/TheLastOfUsRemastered-Android-v0.2.0-arm64.apk
+        run: python3 android/bionic/check_tools_apk.py out/release/TheLastOfUsRemastered-Android-v0.2.1-arm64.apk
       - name: Publish installable TLOU APK
         if: ${{ !contains(github.event.head_commit.message, '[native-only]') }}
         uses: actions/upload-artifact@v4
         with:
-          name: TheLastOfUsRemastered-Android-v0.2.0-arm64
+          name: TheLastOfUsRemastered-Android-v0.2.1-arm64
           path: |
-            out/release/TheLastOfUsRemastered-Android-v0.2.0-arm64.apk
-            out/release/TheLastOfUsRemastered-Android-v0.2.0-arm64.apk.sha256
+            out/release/TheLastOfUsRemastered-Android-v0.2.1-arm64.apk
+            out/release/TheLastOfUsRemastered-Android-v0.2.1-arm64.apk.sha256
           if-no-files-found: error
       - name: Publish built native binaries
         uses: actions/upload-artifact@v4

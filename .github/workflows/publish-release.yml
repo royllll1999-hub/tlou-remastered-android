@@ -10,15 +10,15 @@ on:
       tag:
         description: 'Release tag'
         required: true
-        default: 'v0.2.0-odin3-test'
+        default: 'v0.2.1-odin3-test'
       notes:
         description: 'Release notes file in the repository'
         required: true
-        default: 'tools/release-notes/v0.2.0-odin3-test.md'
+        default: 'tools/release-notes/v0.2.1-odin3-test.md'
       artifact:
         description: 'APK artifact name of that build'
         required: true
-        default: 'TheLastOfUsRemastered-Android-v0.2.0-arm64'
+        default: 'TheLastOfUsRemastered-Android-v0.2.1-arm64'
       prerelease:
         description: 'Mark as a pre-release (test build)'
         type: boolean
