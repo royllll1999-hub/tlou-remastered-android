@@ -5,6 +5,12 @@
 #include <atomic>
 #include <chrono>
 #include <utility>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <cstdlib>
+#include <initializer_list>
+#include <vector>
 #include <boost/container/small_vector.hpp>
 
 #include "common/assert.h"
@@ -18,6 +24,7 @@
 #include "common/elf_info.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/renderer_vulkan/tlou_qualcomm_dead_int_decls.h"
 
 namespace Vulkan {
 
@@ -28,6 +35,101 @@ std::atomic<u64> g_gow3_pipeline_total_ns, g_gow3_pipeline_driver_ns;
 std::atomic<u32> g_gow3_pipelines_built;
 namespace {
 using Clock = std::chrono::steady_clock;
+
+// Exact captured TLOU graphics pair (guest VS c8987d69, PS b7ecfe4a).
+// Both captures from two rejected pipeline keys were byte-identical.
+// No shader hash alone is sufficient to authorize rewriting a permutation.
+// Preserve all outputs, descriptors, execution modes and render state.
+bool LowerCapturedQualcommGraphics(std::span<const u32> src, std::vector<u32>& dst,
+                                   bool vertex) {
+    dst.clear();
+    if (src.size()<5 || src[0]!=0x07230203) return false;
+    // New permutations of the same emitter layout are admitted only when
+    // every removed declaration is proved unused. Keep exact old ALU lowering.
+    if (QualcommDeadIntDecls::Strip(src,dst)) return true;
+    if (vertex && QualcommDeadIntDecls::StripCapturedStorageAliases(src,dst)) return true;
+    u64 hash = 14695981039346656037ull;
+    for (u32 word : src)
+        for (unsigned shift = 0; shift < 32; shift += 8)
+            hash = (hash ^ ((word >> shift) & 255u)) * 1099511628211ull;
+    const bool wide_vertex=vertex && src.size()==9320 && src[3]==1549 &&
+        hash==0xc40a1aaec9bc5787ull;
+    const bool old_fragment=!vertex && src.size()==1710 && src[3]==244 &&
+        hash==0x0515614fcf5f28e0ull;
+    // Captured on 26 Nov 14:56. The three exact modules have no wide/narrow
+    // arithmetic or memory accesses; only dead type/constant declarations.
+    const bool simple_vertex=vertex && src.size()==1271 && src[3]==160 &&
+        (hash==0x427ddcccf807bc1full || hash==0xeafbbb52a907f148ull ||
+         hash==0x685e1111fc2df30aull);
+    const bool simple_fragment=!vertex &&
+        ((src.size()==794 && src[3]==86 && hash==0x6b90c09f2970206eull) ||
+         (src.size()==987 && src[3]==116 && hash==0x7cfa7c6780a57826ull) ||
+         // 26 Nov 15:56: exact captured variants. Removal of the same
+         // 20 dead declarations leaves every executable instruction intact.
+         (src.size()==1196 && src[3]==150 && hash==0x5e58a2cd42355ca8ull) ||
+         (src.size()==1377 && src[3]==183 && hash==0x3febbe927ccab4d0ull) ||
+         (src.size()==920 && src[3]==109 && hash==0x00cfcf50e42565b9ull));
+    if(!(wide_vertex||old_fragment||simple_vertex||simple_fragment))return false;
+    std::vector<u32> out(src.begin(), src.begin() + 5);
+    u32 next = src[3];
+    const u32 mask = next++, shift = next++;
+    auto emit = [&](u32 op, std::initializer_list<u32> a) {
+        out.push_back((u32(a.size()+1)<<16)|op);
+        out.insert(out.end(), a.begin(), a.end());
+    };
+    auto bin = [&](u32 op, u32 a, u32 b) {
+        const u32 id = next++;
+        emit(op, {10,id,a,b}); return id;
+    };
+    // Unsigned full 64-bit product represented as low/high uint32 words.
+    auto product = [&](u32 a,u32 b,u32 type,u32 result) {
+        const u32 a0=bin(199,a,mask),a1=bin(194,a,shift);
+        const u32 b0=bin(199,b,mask),b1=bin(194,b,shift);
+        const u32 p0=bin(132,a0,b0),p1=bin(132,a0,b1);
+        const u32 p2=bin(132,a1,b0),p3=bin(132,a1,b1);
+        const u32 c0=bin(194,p0,shift),c1=bin(199,p1,mask),c2=bin(199,p2,mask);
+        const u32 t=bin(128,bin(128,c0,c1),c2);
+        const u32 h=bin(128,bin(128,bin(128,p3,bin(194,p1,shift)),
+                                     bin(194,p2,shift)),bin(194,t,shift));
+        const u32 low=bin(132,a,b);
+        emit(80,{type,result,low,h});
+    };
+    unsigned extended=0,wide=0,converted=0;
+    for (size_t i=5;i<src.size();) {
+        const u32 n=src[i]>>16, op=src[i]&65535u;
+        if (!n || n>src.size()-i) return false;
+        auto a=src.subspan(i+1,n-1);
+        bool skip=false;
+        if(op==17 && a.size()==1) {
+            // Capabilities corresponding exclusively to the dead narrow/wide
+            // declarations in these exact two modules.
+            switch(a[0]) {case 11:case 22:case 39:case 4433:case 4448:skip=true;break;}
+        } else if ((op==21 || op==5) && !a.empty()) {
+            skip=(a[0]>=4 && a[0]<=7)||a[0]==11;
+        } else if (op==43 && a.size()>=3) {
+            skip=(a[1]>=26 && a[1]<=28)||a[1]==32||a[1]==33;
+        }
+        if(skip){i+=n;continue;}
+        if(wide_vertex && op==54) {
+            emit(43,{10,mask,65535}); emit(43,{10,shift,16});
+        }
+        if(wide_vertex && (op==113||op==132||op==128) && a.size()>=3 &&
+            a[0]==11 && a[1]>=447 && a[1]<=450) {
+            ++wide;i+=n;continue;
+        }
+        if(wide_vertex && op==124 && a.size()==3 && a[0]==14 && a[1]==451 && a[2]==450) {
+            product(441,446,14,451);++converted;i+=n;continue;
+        }
+        if(wide_vertex && op==151 && a.size()==4 && a[0]==42) {
+            product(a[2],a[3],a[0],a[1]);++extended;i+=n;continue;
+        }
+        out.insert(out.end(),src.begin()+i,src.begin()+i+n);i+=n;
+    }
+    if(wide_vertex && (extended!=6 || wide!=4 || converted!=1))return false;
+    out[3]=wide_vertex?next:src[3];
+    dst=std::move(out);
+    return true;
+}
 // gow3 19 Oct 2026 (#40, AMD Radeon RX 9070 XT): a graphics pipeline the driver refused
 // (ErrorInitializationFailed) stopped every game at start. It is now created again without the
 // pipeline cache and pipeline binaries; refused again, its draws are skipped and it is logged.
@@ -317,7 +419,12 @@ GraphicsPipeline::GraphicsPipeline(
         .requiredSubgroupSize = 64,
     };
     for (auto& stage : shader_stages) {
-        stage.pNext = instance.IsSubgroupSize64Supported() ? &subgroup_size_ci : nullptr;
+        // Qualcomm may support subgroup size control in compute but not
+        // fragment/vertex. Do not submit invalid required-size stage chains.
+        const bool require64=instance.GetDriverID()==vk::DriverId::eQualcommProprietary
+            ? instance.CanRequireSubgroup64(stage.stage)
+            : instance.IsSubgroupSize64Supported();
+        stage.pNext = require64 ? &subgroup_size_ci : nullptr;
     }
 
     const auto depth_format =
@@ -496,6 +603,133 @@ GraphicsPipeline::GraphicsPipeline(
     if (pipeline_result != vk::Result::eSuccess) {
         pipe = CreateRefusedAgain(device, pipeline_info, pipeline_result, key_hash, "graphics pipeline");
     }
+    // Keep replacement module handles alive through the optional square pass.
+    std::vector<vk::UniqueShaderModule> recovered_modules;
+    // Retry the exact same rendering state without driver optimizer passes.
+    // With a native subgroup of 64, explicit 64 is redundant for graphics.
+    if (!pipe && pipeline_result==vk::Result::eErrorUnknown &&
+        instance.GetDriverID()==vk::DriverId::eQualcommProprietary) {
+        auto compat=pipeline_info;
+        auto stages_compat=shader_stages;
+        if (instance.SubgroupSize()==64)
+            for (auto& stage:stages_compat)stage.pNext=nullptr;
+        compat.pStages=stages_compat.data();
+        auto [rr,rp]=device.createGraphicsPipelineUnique(nullptr,compat);
+        if(rr!=vk::Result::eSuccess) {
+            compat.flags|=vk::PipelineCreateFlagBits::eDisableOptimization;
+            auto retry=device.createGraphicsPipelineUnique(nullptr,compat);
+            rr=retry.result;rp=std::move(retry.value);
+        }
+        if(rr!=vk::Result::eSuccess) {
+            constexpr auto vs=u32(Shader::SwStage::Vertex);
+            constexpr auto fs=u32(Shader::SwStage::Fragment);
+            // Exact byte identities, not guest hashes, authorize the lowering.
+            if(infos[vs] && infos[fs]) {
+                std::vector<u32> vs_src,fs_src,vs_lower,fs_lower;
+                const auto get=[&](u32 stage,std::vector<u32>& words) {
+                    return CopyShaderModuleSource(device,modules[stage],words) ||
+                           LoadExactComputeSpirv(infos[stage]->pgm_hash,key.stage_hashes[stage],words);
+                };
+                const bool have_vs=get(vs,vs_src),have_fs=get(fs,fs_src);
+                const bool lower_vs=have_vs&&LowerCapturedQualcommGraphics(vs_src,vs_lower,true);
+                const bool lower_fs=have_fs&&LowerCapturedQualcommGraphics(fs_src,fs_lower,false);
+                std::printf("Qualcomm graphics legalization: key=%016llx VS=%u->%u PS=%u->%u normalized=%u/%u\n",
+                    static_cast<unsigned long long>(key_hash),unsigned(vs_src.size()),unsigned(vs_lower.size()),
+                    unsigned(fs_src.size()),unsigned(fs_lower.size()),unsigned(lower_vs),unsigned(lower_fs));
+                if(have_vs && have_fs && (lower_vs||lower_fs)) {
+                    // A module without a proven rewrite remains byte-identical.
+                    // Do not reject a valid rewrite merely because its partner
+                    // has real narrow/wide instructions.
+                    if(!lower_vs)vs_lower=vs_src;
+                    if(!lower_fs)fs_lower=fs_src;
+                    auto make=[&](const std::vector<u32>& words) {
+                        return device.createShaderModuleUnique(vk::ShaderModuleCreateInfo{
+                            .codeSize=words.size()*sizeof(u32),.pCode=words.data()});
+                    };
+                    auto v=make(vs_lower), f=make(fs_lower);
+                    if(v.result==vk::Result::eSuccess && f.result==vk::Result::eSuccess) {
+                        for(auto& stage:stages_compat) {
+                            if(stage.stage==vk::ShaderStageFlagBits::eVertex)stage.module=*v.value;
+                            if(stage.stage==vk::ShaderStageFlagBits::eFragment)stage.module=*f.value;
+                        }
+                        // Prefer optimized code: the rewrite is algebraically
+                        // exact and removes the wide ALU compiler failure mode.
+                        compat.flags=pipeline_info.flags;
+                        // The normalized shader has its own Vulkan driver key.
+                        // Save/restore only binaries matching this actual create
+                        // info, never alias the original rejected pipeline.
+                        auto retry=CreateCachedGraphicsPipeline(device,pipeline_cache,compat,key,
+                            instance.GetPipelineBinaryGlobalKey(),binary_directory);
+                        if(retry.result!=vk::Result::eSuccess) {
+                            compat.flags|=vk::PipelineCreateFlagBits::eDisableOptimization;
+                            retry=CreateCachedGraphicsPipeline(device,pipeline_cache,compat,key,
+                                instance.GetPipelineBinaryGlobalKey(),binary_directory);
+                        }
+                        rr=retry.result;rp=std::move(retry.value);
+                        if(rr==vk::Result::eSuccess) {
+                            recovered_modules.push_back(std::move(v.value));
+                            recovered_modules.push_back(std::move(f.value));
+                            // pipeline_info points to this stable array. The
+                            // same exact variants must be used by square pass.
+                            std::ranges::copy(stages_compat,shader_stages.begin());
+                            std::printf("Qualcomm graphics recovered: verified dead declarations or exact ALU lowering VS/PS key=%016llx\n",
+                                static_cast<unsigned long long>(key_hash));
+                        }
+                    }
+                }
+            }
+        }
+        if(rr==vk::Result::eSuccess) {
+            pipe=std::move(rp);
+            std::printf("Qualcomm graphics recovered: unchanged shader/state key=%016llx\n",
+                static_cast<unsigned long long>(key_hash));
+        } else {
+            std::printf("Qualcomm graphics still refused: key=%016llx result=%s\n",
+                static_cast<unsigned long long>(key_hash),vk::to_string(rr).c_str());
+            // Capture exact rejected permutations, not arbitrary binaries with
+            // matching guest hashes. Keep capture small and serialize writers.
+            static std::mutex capture_mutex;
+            static unsigned captures=0;
+            std::scoped_lock lock{capture_mutex};
+            if(captures<12) if(const char* root=std::getenv("GOW3_GPU_USER_DIR");root&&*root) {
+                const unsigned slot=captures++;
+                const std::filesystem::path dir(root);
+                std::ofstream report(dir/("qualcomm-graphics-"+std::to_string(slot)+".txt"));
+                report<<"key="<<std::hex<<key_hash<<" native_subgroup="<<std::dec<<instance.SubgroupSize()
+                      <<" colors="<<unsigned(key.num_color_attachments)<<" depth="<<unsigned(key.z_format)
+                      <<" stencil="<<unsigned(key.stencil_format)<<"\n";
+                report<<"state topology="<<unsigned(topology)
+                      <<" depth_vk="<<unsigned(pipeline_rendering_ci.depthAttachmentFormat)
+                      <<" stencil_vk="<<unsigned(pipeline_rendering_ci.stencilAttachmentFormat)
+                      <<" samples="<<unsigned(sdata.multisampling.rasterizationSamples)
+                      <<" sample_shading="<<unsigned(sdata.multisampling.sampleShadingEnable)
+                      <<" mixed_samples="<<unsigned(instance.IsMixedDepthSamplesSupported())
+                      <<" dynamic_depth="<<unsigned(instance.IsExtendedDynamicState3Supported())
+                      <<" dynamic_vertex="<<unsigned(instance.IsVertexInputDynamicState())
+                      <<" polygon="<<unsigned(raster_chain.get().polygonMode)
+                      <<" stages="<<shader_stages.size()<<"\n";
+                for(u32 i=0;i<key.num_color_attachments;++i)
+                    report<<"color["<<i<<"] vk="<<unsigned(color_formats[i])
+                          <<" samples="<<unsigned(color_samples[i])
+                          <<" mask="<<static_cast<unsigned>(static_cast<VkColorComponentFlags>(attachments[i].colorWriteMask))
+                          <<" blend="<<unsigned(attachments[i].blendEnable)<<"\n";
+                for(const auto& stage:shader_stages)
+                    report<<"vk_stage="<<unsigned(stage.stage)
+                          <<" require64="<<unsigned(stage.pNext!=nullptr)<<"\n";
+                for(size_t i=0;i<MaxShaderStages;++i)if(infos[i]) {
+                    std::vector<u32> spv;
+                    const bool ok=CopyShaderModuleSource(device,modules[i],spv)||
+                        LoadExactComputeSpirv(infos[i]->pgm_hash,key.stage_hashes[i],spv);
+                    report<<"stage="<<i<<" guest_hash="<<std::hex<<infos[i]->pgm_hash
+                          <<" permutation="<<key.stage_hashes[i]<<" bytes="<<std::dec<<(ok?spv.size()*4:0)<<"\n";
+                    if(ok) {
+                        std::ofstream out(dir/("qualcomm-graphics-"+std::to_string(slot)+"-"+std::to_string(i)+".spv"),std::ios::binary);
+                        out.write(reinterpret_cast<const char*>(spv.data()),std::streamsize(spv.size()*4));
+                    }
+                }
+            }
+        }
+    }
     pipeline = std::move(pipe);
     if (!pipeline) {
         g_gow3_pipeline_total_ns += NsSince(started);
@@ -622,7 +856,7 @@ void GraphicsPipeline::BuildDescSetLayout(bool preloading) {
             });
         }
     }
-    uses_push_descriptors = binding < instance.MaxPushDescriptors();
+    SelectDescriptorLayout(binding, std::span<const vk::DescriptorSetLayoutBinding>{bindings.data(),bindings.size()});
     const auto flags = uses_push_descriptors
                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
                            : vk::DescriptorSetLayoutCreateFlagBits{};

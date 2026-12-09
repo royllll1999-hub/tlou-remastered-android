@@ -54,6 +54,9 @@ KNOWN_EBOOTS = {
 # which was reached on-device after fixing the worker's FS/GS TLS.
 # Never apply these offsets to an unverified game executable.
 TLOU_111_SWITCH_SHA256 = "3cfa475f88ca68485b6b9230e62b84e195cdbe19e6f7295c110b8dcf8f20884e"
+TLOU_111_CUSA00557_SHA256 = "31f3b0d120803878d10a7184d139c545de334394dd7dd6ca6058a7c995e484a7"
+TLOU_111_SWITCH_SHA256S = frozenset((TLOU_111_SWITCH_SHA256, TLOU_111_CUSA00557_SHA256))
+TLOU_111_ENTRY_POLICY = "tlou-111-verified-switch-worker-v2"
 TLOU_111_SWITCH_PC = 0xB59FF7
 TLOU_111_SWITCH_TABLE = 0x117D550
 TLOU_111_SWITCH_SLOTS = 11
@@ -104,6 +107,84 @@ TLOU_111_KNOWN_INDIRECT_CALLERS = (
     0xA1EA44, 0x9DB103, 0x9DBB8C,
 )
 
+# CUSA00556 01.00: the user's verified SELF and AOT runtime log show
+# miss +0x910580 kind=call from +0x8e4421. Disassembly confirms
+# +0x910580 starts an x86 instruction INSIDE the function at +0x910510.
+# Exact extra entry alone can miss a mid-function call continuation;
+# --granular-funcs must cover the containing function as well.
+# Signature digests are derived from the supplied 01.00 SELF; no game bytes
+# are embedded in the repository. Never apply these offsets to 01.11.
+TLOU_100_CALL_SELF_SHA256 = "e5f0aa322f60bd90637cc10d83de08c77885b1921084021c630e04ed3d6febf7"
+TLOU_100_MIDCALL_PC = 0x910580
+TLOU_100_MIDCALL_SIGNATURE_LEN = 32
+TLOU_100_MIDCALL_SIGNATURE_SHA256 = "df49c03be784fb3f0fcaaab7471be3da6ad977595c75ab399a198093079692a2"
+TLOU_100_MIDCALL_FUNCTION = 0x910510
+TLOU_100_MIDCALL_CALLER = 0x8E4421
+TLOU_100_GRANULAR_CALL_FAMILY = (
+    TLOU_100_MIDCALL_FUNCTION, TLOU_100_MIDCALL_PC,
+    0x9105C0, 0x910670, TLOU_100_MIDCALL_CALLER,
+    # The actual 01.00 native CALL backtrace in the exported log.
+    0xFD27, 0xB266, 0xAAD921, 0xA8FFC2,
+)
+
+# Preemptively cover the related indirect-call families in ONE compilation,
+# not one newly discovered inner-function target per expensive AOT rebuild.
+# Same proven bounded instruction-offset sweep used for 01.11 worker hotspots.
+# 32+32+32+20+32 KiB ~148 KiB. Do not turn on whole-image granularity,
+# which could explode memory, native unit count and compilation time.
+TLOU_100_CALL_HOTSPOTS = (
+    (0x90C000, 0x914000),  # SIMD callback target (+0x910580)
+    (0x8E0000, 0x8E8000),  # indirect-call caller (+0x8e4421)
+    (0xA8C000, 0xA94000),  # callback backtrace (+0xa8ffc2)
+    (0xAAC000, 0xAB1000),  # callback backtrace (+0xaad921)
+    (0x9000, 0x11000),    # low-level dispatch (+0xb266,+0xfd27)
+)
+TLOU_100_CALL_HOTSPOT_STEP = 1
+TLOU_100_ENTRY_POLICY = "tlou-100-batched-call-hotspots-v2"
+
+
+def verified_100_midcall_status(boot: Path, eboot_sha: str) -> dict | None:
+    """Verify the target in the linked executable, not a brittle SELF hash.
+
+    main() already checks the game SHA-256 and compares ALL executable bytes
+    with the linked image via verify_eboot_image(). A 32-byte signature taken
+    from the SELF must not prevent compiling a valid linked image. If it does
+    not match, request a fresh build instead of reusing old compiled shards.
+    The compiler then proves +0x910580 exists using --check-entries.
+    """
+    if eboot_sha != TLOU_100_CALL_SELF_SHA256:
+        return None
+    try:
+        from .patch_variants import boot_layout
+    except ImportError:
+        from patch_variants import boot_layout
+    image_start, size, segments = boot_layout(boot)
+    address = TLOU_100_MIDCALL_PC
+    length = TLOU_100_MIDCALL_SIGNATURE_LEN
+    if address + length > size or not any(
+        start <= address and address + length <= end and executable
+        for start, end, executable in segments
+    ):
+        raise ValueError("1.00 AOT CALL address is outside executable linked code")
+    with boot.open("rb") as stream:
+        stream.seek(image_start + address)
+        code = stream.read(length)
+    if len(code) != length:
+        raise ValueError("Truncated linked CALL instruction data")
+    return {
+        "entry": address,
+        "signature_matches": (
+            hashlib.sha256(code).hexdigest() ==
+            TLOU_100_MIDCALL_SIGNATURE_SHA256
+        ),
+    }
+
+
+def verified_100_midcall_entries(boot: Path, eboot_sha: str) -> list[int]:
+    status = verified_100_midcall_status(boot, eboot_sha)
+    return [status["entry"]] if status else []
+
+
 
 
 def known_switch_entries(boot: Path, eboot_sha: str) -> list[int]:
@@ -113,7 +194,7 @@ def known_switch_entries(boot: Path, eboot_sha: str) -> list[int]:
     that table and invalidates the whole existing --resume cache. Preseeding
     all cases now avoids a separate full rebuild for every unvisited case.
     """
-    if eboot_sha != TLOU_111_SWITCH_SHA256:
+    if eboot_sha not in TLOU_111_SWITCH_SHA256S:
         return []
     info = check_boot(boot)
     image_start = boot.stat().st_size - info["size"]
@@ -150,6 +231,18 @@ def known_switch_entries(boot: Path, eboot_sha: str) -> list[int]:
                                 for delta in struct.unpack("<4i", second)))
     if second_targets != [0x9C7667, 0x9C769E, 0x9C76D2, 0x9C7708]:
         raise ValueError("Unexpected 1.11 second switch targets")
+    # The CUSA00557 executable is independently SHA-selected. Accept shared
+    # offsets only after both dispatch signatures and table shapes match.
+    if eboot_sha == TLOU_111_CUSA00557_SHA256:
+        try:
+            from .patch_variants import boot_layout
+        except ImportError:
+            from patch_variants import boot_layout
+        _, _, segments = boot_layout(boot)
+        for target in targets + second_targets + list(TLOU_111_WORKER_JUMP_TARGETS):
+            if not any(start <= target < end and executable
+                       for start, end, executable in segments):
+                raise ValueError("CUSA00557 AOT entry outside executable code")
     return sorted(set(targets + second_targets))
 
 
@@ -185,7 +278,15 @@ def granular_risk_entries(eboot_sha: str, misses: Path | None,
     """
     import re
     risk = set()
-    if eboot_sha == TLOU_111_SWITCH_SHA256:
+    if eboot_sha == TLOU_100_CALL_SELF_SHA256:
+        # The observed 01.00 AOT miss is a CALL inside a SIMD function.
+        # Granularize its complete owner and the indirect caller; this is
+        # not the expensive whole-image granularization.
+        risk.update(TLOU_100_GRANULAR_CALL_FAMILY)
+        for first, last in TLOU_100_CALL_HOTSPOTS:
+            risk.update(range(first, min(last, image_size),
+                              TLOU_100_CALL_HOTSPOT_STEP))
+    if eboot_sha in TLOU_111_SWITCH_SHA256S:
         risk.update(TLOU_111_WORKER_JUMP_TARGETS)
         risk.update(TLOU_111_KNOWN_INDIRECT_CALLERS)
         # --granular-funcs resolves each hint to its enclosing function.
@@ -198,8 +299,12 @@ def granular_risk_entries(eboot_sha: str, misses: Path | None,
     if misses and misses.is_file():
         with misses.open("r", encoding="utf-8", errors="replace") as stream:
             for line in stream:
+                # 1.00 has a verified indirect CALL into the middle of a
+                # native function. Keep the proven 1.11 jump-only selector
+                # unchanged to avoid an unrelated 1.11 recompilation.
+                kind = "(?:jump|call)" if eboot_sha == TLOU_100_CALL_SELF_SHA256 else "jump"
                 match = re.match(
-                    r"^\s*miss\s+\+(?:0x)?([0-9a-fA-F]+)\b.*\bkind=jump\b", line)
+                    r"^\s*miss\s+\+(?:0x)?([0-9a-fA-F]+)\b.*\bkind=" + kind + r"\b", line)
                 if not match:
                     continue
                 risk.add(int(match.group(1), 16))
@@ -229,7 +334,10 @@ def prepare_extra_entries(boot: Path, eboot_sha: str, misses: Path | None,
     known = known_switch_entries(boot, eboot_sha)
     image_size = check_boot(boot)["size"]
     observed = (list(TLOU_111_WORKER_JUMP_TARGETS)
-                if eboot_sha == TLOU_111_SWITCH_SHA256 else [])
+                if eboot_sha in TLOU_111_SWITCH_SHA256S else [])
+    # Always include the reproducible 01.00 native mid-function CALL,
+    # including on clean installs with no exported aot-misses.log.
+    observed += verified_100_midcall_entries(boot, eboot_sha)
     if any(target >= image_size for target in observed):
         raise ValueError("Validated 1.11 worker entry outside the linked image")
     missed = verified_miss_entries(misses, image_size)
@@ -634,6 +742,9 @@ def main(argv=None):
         # Do not put any optional visual/resolution byte changes into the
         # baseline image; otherwise the 'off' version cannot be selected.
         catalog_mode = version == "1.11" and native_options is not None
+        catalog_mode_100 = version == "1.00"
+        if catalog_mode_100 and native_options is None:
+            raise ValueError("TLOU 1.00 native AOT requires explicit patch options")
         native_patches = prepare_native_animation_patch(
             boot, digest, native_boot, native_options, catalog_mode=catalog_mode)
         variant_info = None
@@ -644,6 +755,16 @@ def main(argv=None):
                 from patch_variants import create_catalog
             variant_info = create_catalog(
                 native_boot, digest, out / "aot" / "tlou-111-all-variants.txt")
+        elif catalog_mode_100:
+            # The 01.00 runtime applies the same guarded BBPATCH2 patches at
+            # every launch. Translating unpatched bytes without alternatives
+            # caused code 22 at +0x946180. Compile ALL choices once instead.
+            try:
+                from .patch_variants import create_catalog_100
+            except ImportError:
+                from patch_variants import create_catalog_100
+            variant_info = create_catalog_100(
+                boot, digest, out / "aot" / "tlou-100-all-variants.txt")
         staged = stage_boot(native_boot if native_patches else boot, out / "bb-prepared")
         aot = out / "aot"
         aot.mkdir(exist_ok=True)
@@ -671,6 +792,59 @@ def main(argv=None):
             command += ["--variant-report"]
             if "--no-dirty-check" in command:
                 raise ValueError("Native patch variants require dirty-entry checks")
+            # Preserve --resume for 01.00 even when repairing an older,
+            # already compiled library missing an indirect CALL entry.
+            # bb-recomp's per-shard .stat keys verify image, unit set,
+            # granular selections and codegen. Incompatible shards are
+            # recompiled; compatible ones are reused. The old unconditional
+            # --resume removal forced all 64 shards on every 01.00 build.
+        # A valid 01.00 AOT from the previous APK may already contain all
+        # thirteen patch variants but lack the indirect CALL entry coverage.
+        # Reuse its original work directory and the compiler's compatible
+        # intermediate objects; never trust the previous final .so as repaired.
+        previous_100_report = None
+        repair_100 = False
+        if catalog_mode_100:
+            previous_path = out / "aot-report.json"
+            if previous_path.is_file():
+                try:
+                    previous = json.loads(previous_path.read_text(encoding="utf-8"))
+                except (ValueError, OSError):
+                    previous = None
+                if (isinstance(previous, dict)
+                    and previous.get("version") == "1.00"
+                    and previous.get("input_boot_sha256") == sha256(boot)
+                    and previous.get("status") == "aarch64_generated_native_ready"
+                    and isinstance(previous.get("variant_catalog"), dict)
+                    and previous["variant_catalog"].get("profile")
+                        == "tlou-100-variants-v1"):
+                    previous_100_report = previous
+                    repair_100 = (previous.get("verified_100_entry_policy")
+                                  != TLOU_100_ENTRY_POLICY
+                                  or previous.get("granular_policy")
+                                  != "tlou-100-batched-call-hotspots-v1")
+        midcall_status = (
+            verified_100_midcall_status(staged, digest)
+            if catalog_mode_100 else None
+        )
+        # If the historical signature mismatches, do not consume potentially
+        # incompatible intermediate code. Recompile fully ONCE. A subsequent
+        # build with the same input and the compiler-verified entry policy may
+        # safely resume; --check-entries remains mandatory on every run.
+        previously_proven_100 = bool(
+            previous_100_report is not None and
+            previous_100_report.get("verified_100_entry_policy")
+                == TLOU_100_ENTRY_POLICY and
+            previous_100_report.get("entry_check_completed") is True and
+            previous_100_report.get("status") == "aarch64_generated_native_ready"
+        )
+        full_rebuild_100 = bool(
+            catalog_mode_100 and midcall_status is not None
+            and not midcall_status["signature_matches"]
+            and not previously_proven_100
+        )
+        if full_rebuild_100:
+            command.remove("--resume")
         # All 11 entries of the verified 1.11 scheduler switch are seeded at
         # once. This avoids repeated full recompilation as new cases execute.
         seed_file = aot / "verified-extra-entries.txt"
@@ -704,7 +878,10 @@ def main(argv=None):
                   "variant_catalog": variant_info,
                   "native_patches": native_patches,
                   "native_patch_options": native_options,
-                  "native_codegen_profile": AOT_111_PERFORMANCE_PROFILE if fast_111 else "conservative-O1",
+                  "native_codegen_profile": (
+                      AOT_111_PERFORMANCE_PROFILE if fast_111
+                      else "tlou-100-llvmO1-native-variants-v1" if catalog_mode_100
+                      else "conservative-O1"),
                   "native_codegen_flags": list(cpu_flags),
                   "runtime_code_immutable": not bool(variant_info),
                   "runtime_patch_contract": (
@@ -719,9 +896,30 @@ def main(argv=None):
                   "input_boot": check_boot(boot), "translation_command": command,
                   "runtime_integrated": False, "status": "staged",
                   "verified_switch_targets": [f"+0x{x:x}" for x in seed_targets],
+                  "verified_111_entry_policy": (TLOU_111_ENTRY_POLICY
+                      if digest in TLOU_111_SWITCH_SHA256S else ""),
                   "extra_entry_count": len(added_entries),
+                  "resume_enabled": "--resume" in command,
+                  "full_rebuild_100": full_rebuild_100,
+                  "linked_midcall_signature_matches": (
+                      midcall_status["signature_matches"]
+                      if midcall_status is not None else None),
+                  "entry_check_completed": False,
+                  "repair_previous_100_aot": repair_100,
+                  "repair_previous_100_units": (
+                      previous_100_report.get("unit_count",0)
+                      if previous_100_report is not None else 0),
+                  "verified_100_entry_policy": (
+                      TLOU_100_ENTRY_POLICY if version == "1.00" else ""),
+                  "verified_100_midcall_entries": (
+                      [f"+0x{x:x}" for x in
+                       verified_100_midcall_entries(staged, digest)]
+                      if version == "1.00" else []),
                   "granular_risk_hint_count": len(granular_hints),
-                  "granular_policy": "verified-indirect-miss-owners-and-callers",
+                  "granular_policy": (
+                      "tlou-100-batched-call-hotspots-v1"
+                      if version == "1.00"
+                      else "verified-indirect-miss-owners-and-callers"),
                   "tso_profile": args.tso_profile,
                   "guest_memory_model": ("relaxed_ARM64_no_TSO_UNSAFE"
                                          if args.tso_profile == "off"
@@ -750,12 +948,38 @@ def main(argv=None):
                 raise ValueError("Output is not AArch64")
             if meta.get("abi_version") != 2 or meta.get("so_sha256") != sha256(so):
                 raise ValueError("Unexpected AOT ABI or .so hash")
+            if catalog_mode_100:
+                # Confirm the compile completed before advertising the repair.
+                # --check-entries is a compiler quality gate (nonzero exit
+                # means no complete native library may be considered ready).
+                # Record the actual reuse count for users instead of claiming
+                # that all 64 shards could necessarily be reused.
+                stats = (aot / "compile.txt").read_text(
+                    encoding="utf-8", errors="replace")
+                reuse = re.search(r"reuse:\s*(\d+) of (\d+) shards kept", stats)
+                if not reuse:
+                    reuse = re.search(
+                        r"resume:\s*reused (\d+) of (\d+) shards", stats)
+                if reuse:
+                    reused, total = (int(reuse.group(1)), int(reuse.group(2)))
+                    if 0 <= reused <= total == args.shards:
+                        report["reuse_shards"] = reused
+                        report["rebuilt_shards"] = total - reused
+                elif full_rebuild_100:
+                    report["reuse_shards"] = 0
+                    report["rebuilt_shards"] = args.shards
+                # Reuse counts are informative, never a blocker if the
+                # compiler has successfully checked all requested entries.
+                report["repair_status"] = (
+                    "verified-native-100-entry-repaired"
+                    if repair_100 else "verified-native-100-entry-ready")
             report["coverage"] = verify_aot_coverage(aot / "compile.txt", meta)
             if variant_info:
                 report["variant_build"] = verify_native_variant_coverage(
                     aot / "compile.txt", variant_info)
                 if int(meta.get("abi_flags", 0)) & 6 != 6:
                     raise ValueError("Native variant ABI lacks dirty-entry and variant flags")
+            report["entry_check_completed"] = bool(checked_entries)
             report["status"] = "aarch64_generated_native_ready"
             report["runtime_integrated"] = True
             report["unit_count"] = meta.get("unit_count")

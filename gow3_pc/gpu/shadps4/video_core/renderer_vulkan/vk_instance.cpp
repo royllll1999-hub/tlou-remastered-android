@@ -5,6 +5,11 @@
 #include <mutex>
 #include <vector>
 #include <cstdlib>
+#ifdef __ANDROID__
+#include <fstream>
+#include <string>
+#include <sys/stat.h>
+#endif
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -116,6 +121,31 @@ std::vector<vk::PhysicalDevice> EnumeratePhysicalDevices(vk::UniqueInstance& ins
     auto [devices_result, devices] = instance->enumeratePhysicalDevices();
     ASSERT_MSG(devices_result == vk::Result::eSuccess, "Failed to enumerate physical devices: {}",
                vk::to_string(devices_result));
+#ifdef __ANDROID__
+    // An isolated Android Vulkan loader must actually map the selected external
+    // ICD, not successfully enumerate the device using the stock driver.
+    const char* strict=std::getenv("TLOU_EXTERNAL_QUALCOMM_DRIVER");
+    const char* expected=std::getenv("GOW3_VULKAN_DRIVER");
+    if(strict && strict[0]=='1' && expected && *expected) {
+        struct stat target{};
+        bool mapped=false;
+        if(stat(expected,&target)==0) {
+            std::ifstream maps("/proc/self/maps");
+            std::string line;
+            while(std::getline(maps,line)) {
+                const auto slash=line.find('/');
+                if(slash==std::string::npos)continue;
+                struct stat actual{};
+                if(stat(line.c_str()+slash,&actual)==0 &&
+                    actual.st_dev==target.st_dev && actual.st_ino==target.st_ino) {
+                    mapped=true;break;
+                }
+            }
+        }
+        ASSERT_MSG(mapped,"The requested external Qualcomm ICD was not mapped: {}",expected);
+        std::fprintf(stderr,"TLOU Qualcomm: verified selected ICD mapped: %s\n",expected);
+    }
+#endif
     return std::move(devices);
 }
 
@@ -622,7 +652,16 @@ bool Instance::CreateDevice() {
         return !(env && env[0] == '0');
     }();
     static constexpr std::array queue_priorities = {1.0f, 1.0f, 1.0f};
-    const u32 queue_count =
+    // Android's AHardwareBuffer presenter submits on the graphics queue
+    // already. Do not activate the desktop third-queue present lock or
+    // synchronous side-queue fetches solely because the proprietary ICD
+    // advertises additional logical graphics queues. Match the single-queue
+    // path used by Turnip when it exposes one graphics queue.
+    bool single_graphics_queue = false;
+#ifdef __ANDROID__
+    single_graphics_queue = GetDriverID() == vk::DriverId::eQualcommProprietary;
+#endif
+    const u32 queue_count = single_graphics_queue ? 1u :
         std::min<u32>(present_queue_wanted ? 3u : 2u,
                       family_properties[queue_family_index].queueCount);
     std::vector<vk::DeviceQueueCreateInfo> queue_infos = {vk::DeviceQueueCreateInfo{
@@ -648,8 +687,13 @@ bool Instance::CreateDevice() {
                 break;
             }
         }
-        std::printf("GPU: sparse binds on queue family %u (the graphics family %u has none)\n",
-                    sparse_queue_family_index, queue_family_index);
+        if (!(family_properties[sparse_queue_family_index].queueFlags &
+              vk::QueueFlagBits::eSparseBinding)) {
+            std::printf("GPU: no queue supports sparse binding; using dense buffer arenas\n");
+        } else {
+            std::printf("GPU: sparse binds on queue family %u (graphics family %u has none)\n",
+                        sparse_queue_family_index, queue_family_index);
+        }
     }
 
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
@@ -930,13 +974,26 @@ bool Instance::CreateDevice() {
     if (queue_count > 1) {
         copy_queue = device->getQueue(queue_family_index, 1);
     }
+#ifdef __ANDROID__
+    std::printf("TLOU Vulkan queue topology: driver=%s family=%u available=%u created=%u copy=%u present=%u\n",
+                vk::to_string(GetDriverID()).c_str(),queue_family_index,
+                family_properties[queue_family_index].queueCount,queue_count,
+                unsigned(queue_count>1),unsigned(queue_count>2));
+#endif
     std::printf("GPU: presents on %s\n",
                 queue_count > 2 ? "their own queue (GOW3_PRESENT_QUEUE=0: the graphics queue)"
+                : single_graphics_queue ? "the graphics queue (Android Qualcomm single-queue policy)"
                 : present_queue_wanted ? "the graphics queue (the family has no third queue)"
                                        : "the graphics queue (GOW3_PRESENT_QUEUE=0)");
-    sparse_queue = sparse_queue_family_index == queue_family_index
-                       ? graphics_queue
-                       : device->getQueue(sparse_queue_family_index, 0);
+    // A graphics queue without SPARSE_BINDING is NOT a legal fallback for
+    // vkQueueBindSparse. On Android KGSL the buffer cache uses dense arenas.
+    sparse_queue = (features.sparseBinding && features.sparseResidencyBuffer &&
+                    (family_properties[sparse_queue_family_index].queueFlags &
+                     vk::QueueFlagBits::eSparseBinding))
+                       ? (sparse_queue_family_index == queue_family_index
+                              ? graphics_queue
+                              : device->getQueue(sparse_queue_family_index, 0))
+                       : vk::Queue{};
 
     if (calibrated_timestamps) {
         const auto [time_domains_result, time_domains] =

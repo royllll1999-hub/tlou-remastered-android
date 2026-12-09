@@ -35,5 +35,16 @@ class OdinOutputAndSharpness(unittest.TestCase):
             self.assertIn(ru, tsv)
 
 
+class Odin021Merge(unittest.TestCase):
+    def test_upstream_021_options_live_in_fork_tabs(self):
+        main = (JAVA / "MainActivity.java").read_text()
+        for key in ('"distant_geometry_lod"', '"ssr"', '"cheat_ammo"', '"cheat_flashlight"',
+                    '"game_orientation_v3"', '"control_style"', "controlSizeSetting(touch)"):
+            self.assertIn(key, main)
+        aot = (JAVA / "RuntimeAot.java").read_text()
+        self.assertIn('PROFILE_111="tlou-111-variants-v5-odin3"', aot)
+        self.assertIn('RESOLUTIONS={"900","828","720","540","360"}', aot)
+
+
 if __name__ == "__main__":
     unittest.main()

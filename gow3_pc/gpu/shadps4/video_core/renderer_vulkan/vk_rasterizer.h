@@ -117,9 +117,9 @@ public:
     u32 ReadDataFromGds(u32 gsd_offset);
     bool InvalidateMemory(VAddr addr, u64 size, bool assume_locks = false);
     /// GPU thread, before a write the guest can observe (see Scheduler::WaitHostCopies).
-    void WaitHostCopies() {
+    void WaitHostCopies(std::source_location caller = std::source_location::current()) {
         DrainDrawPipe();
-        scheduler.WaitHostCopies();
+        scheduler.WaitHostCopies(caller);
     }
 
     /// gow3: GPU command thread: waits until the draw recording thread has recorded every
@@ -179,6 +179,9 @@ public:
     }
     /// Runs `signal` after the guest memory copies issued so far, without waiting here.
     /// gow3: draws go through the two-stage draw pipeline (multithreaded rendering).
+    // A disabled toggle can still leave an allocated pipe to drain; test the
+    // actual pipe existence, not the toggle, before eliding a no-op drain.
+    [[nodiscard]] bool HasDrawPipe() const { return bool(draw_pipe); }
     bool DrawPipeActive() const {
         return UseDrawPipe();
     }
@@ -197,6 +200,38 @@ public:
     void LandWatchedReadback(VAddr addr, bool assume_locks);
     void WaitDrawPipeForCapture();
     void ProcessDownloadImages();
+    // Only called on the draw-pipe owner. Keep the synchronous path whenever
+    // an EOS could cross an image, DMA or buffer readback dependency.
+    // A historical 64 KiB write bit is not an active dependency. Check
+    // the actual page (including pending snapshots), retaining the global
+    // ordering gates for readback fences and image downloads.
+    enum class EosBlock : u32 { None, Direct, QueuedResults, DeferredFence, LabelPage, Image };
+    [[nodiscard]] EosBlock SimpleEosBlock(VAddr label) {
+        if (!scheduler.IsRecordingDeferred()) return EosBlock::Direct;
+        // The original EOS slow path waits for recorder copies/signals, not
+        // unrelated GPU readback fences. Keep the conservative same-label
+        // test, including hash collisions, so a pending label cannot overtake.
+        if (buffer_cache.HasDeferredSignals() && buffer_cache.MayBeLabelDeferred(label))
+            return EosBlock::DeferredFence;
+        const VAddr page = label & ~VAddr{4095};
+        const auto intersects = [page](const auto& ranges) {
+            for (const auto& [address, size] : ranges) {
+                if (size && address < page + 4096 &&
+                    address + size > page) return true;
+            }
+            return false;
+        };
+        // EOS does not consume the EOP/DMA result queues. Only a queued
+        // result on its label page prevents the existing recorder fast path.
+        if (intersects(dma_results) || intersects(eop_soft_readbacks) ||
+            intersects(eop_open_readbacks) || intersects(eop_readbacks))
+            return EosBlock::QueuedResults;
+        if (buffer_cache.IsRangeGpuWrittenShared(page, 4096) ||
+            buffer_cache.HasPendingReadbackForRange(page, 4096))
+            return EosBlock::LabelPage;
+        if (texture_cache.HasDownloadWork()) return EosBlock::Image;
+        return EosBlock::None;
+    }
     bool IsMapped(VAddr addr, u64 size);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);

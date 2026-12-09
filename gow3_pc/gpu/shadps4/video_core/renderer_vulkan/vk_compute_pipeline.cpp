@@ -16,12 +16,28 @@
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_qualcomm_float_compat.h"
 #include "video_core/renderer_vulkan/vk_qualcomm_image1d_compat.h"
+#include "video_core/renderer_vulkan/vk_qualcomm_tlou_workgroup.h"
+#include "video_core/renderer_vulkan/vk_qualcomm_tlou_u32.h"
+#include "video_core/renderer_vulkan/vk_qualcomm_tlou_lds32.h"
+#include "video_core/renderer_vulkan/vk_qualcomm_tlou_legalize.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_pipeline_serialization.h"
+#include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Vulkan {
 
 namespace {
+// A precompile job owns the exact emitted module before publishing its cache
+// metadata. Never look for an older permutation when the original is in hand.
+bool LoadRecoverySpirv(vk::Device device,vk::ShaderModule module,u64 hash,u64 key,std::vector<u32>& out,std::span<const u32> fresh) {
+    if(CopyShaderModuleSource(device,module,out))return true;
+    if(!fresh.empty()) {
+        if(fresh.size()<5||fresh.size()>1024*1024||fresh[0]!=0x07230203)return false;
+        out.assign(fresh.begin(),fresh.end());return true;
+    }
+    return LoadExactComputeSpirv(hash,key,out);
+}
 // Only entered when the proprietary Qualcomm compiler fails every non-shader-
 // altering pipeline retry. Preserve the actual SPIR-V generated for this
 // shader so a future log contains reproducible input, not just ErrorUnknown.
@@ -78,24 +94,14 @@ void CaptureQualcommComputeFailure(u64 shader_hash, u64 pipeline_key) {
 // shader instructions, or the global GPU shader cache. This can alter FP
 // denormal/signed-zero behavior, so log exactly when the workaround is used.
 bool TryQualcommFloatControlVariant(vk::Device device, const vk::ComputePipelineCreateInfo& original,
-                                   u64 shader_hash, vk::UniquePipeline& pipeline) {
-    auto& db = Storage::DataBase::Instance();
-    if (!db.IsOpened()) return false;
-    const auto prefix = fmt::format("{:#018x}_", shader_hash);
-    std::vector<std::string> names;
-    db.ForEachBlobName(Storage::BlobType::ShaderBinary, [&](const std::string& name) {
-        if (name.starts_with(prefix) && names.size() < 2) names.push_back(name);
-    });
-    // Never attach a different specialization's SPIR-V to this pipeline.
-    if (names.size() != 1) {
-        std::fprintf(stderr,
-                     "Qualcomm compute FP fallback: %zu shader variants found; "
-                     "refusing ambiguous shader=%016llx\n",
-                     names.size(), static_cast<unsigned long long>(shader_hash));
+                                   u64 shader_hash, u64 pipeline_key, vk::UniquePipeline& pipeline,
+                                   std::span<const u32> fresh_spirv) {
+    std::vector<u32> spirv;
+    if (!LoadRecoverySpirv(device,original.stage.module,shader_hash,pipeline_key,spirv,fresh_spirv)) {
+        std::fprintf(stderr,"Qualcomm compute: exact SPIR-V unavailable for shader=%016llx key=%016llx\n",
+                     static_cast<unsigned long long>(shader_hash), static_cast<unsigned long long>(pipeline_key));
         return false;
     }
-    std::vector<u32> spirv;
-    db.Load(Storage::BlobType::ShaderBinary, names[0], spirv);
     std::vector<u32> alternative;
     if (!QualcommFloatCompat::DropExplicitFloatControls(spirv, alternative)) {
         std::fprintf(stderr, "Qualcomm compute FP fallback: no supported "
@@ -146,24 +152,16 @@ bool TryQualcommFloatControlVariant(vk::Device device, const vk::ComputePipeline
 // modes removal. Do not affect Mesa Turnip or any other unverified shader.
 bool TryQualcommNarrowImage1DVariant(vk::Device device,
                                     const vk::ComputePipelineCreateInfo& original,
-                                    u64 shader_hash, vk::UniquePipeline& pipeline) {
+                                    u64 shader_hash, u64 pipeline_key, vk::UniquePipeline& pipeline,
+                                   std::span<const u32> fresh_spirv) {
     constexpr u64 kVerifiedTLOUShaderHash = 0x4a705408ull;
     if (shader_hash != kVerifiedTLOUShaderHash) return false;
-    auto& db = Storage::DataBase::Instance();
-    if (!db.IsOpened()) return false;
-    const auto prefix = fmt::format("{:#018x}_", shader_hash);
-    std::vector<std::string> names;
-    db.ForEachBlobName(Storage::BlobType::ShaderBinary, [&](const std::string& name) {
-        if (name.starts_with(prefix) && names.size() < 2) names.push_back(name);
-    });
-    if (names.size() != 1) {
-        std::fprintf(stderr,
-                     "Qualcomm compute image compatibility: refusing %zu ambiguous shader variants\n",
-                     names.size());
+    std::vector<u32> spirv;
+    if (!LoadRecoverySpirv(device,original.stage.module,shader_hash,pipeline_key,spirv,fresh_spirv)) {
+        std::fprintf(stderr,"Qualcomm compute: exact SPIR-V unavailable for shader=%016llx key=%016llx\n",
+                     static_cast<unsigned long long>(shader_hash), static_cast<unsigned long long>(pipeline_key));
         return false;
     }
-    std::vector<u32> spirv;
-    db.Load(Storage::BlobType::ShaderBinary, names[0], spirv);
     if (spirv.size() < 5 || spirv[0] != 0x07230203) return false;
 
     // The attached 6020-byte shader declares read-without-format but NEVER
@@ -238,7 +236,8 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                                  DescriptorHeap& desc_heap, const Shader::Profile& profile,
                                  vk::PipelineCache pipeline_cache, ComputePipelineKey compute_key_,
                                  const Shader::Info& info_, vk::ShaderModule module,
-                                 SerializationSupport& sdata, bool preloading /*=false*/)
+                                 SerializationSupport& sdata, bool preloading /*=false*/,
+                                 std::span<const u32> fresh_spirv)
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache, true},
       compute_key{compute_key_} {
     auto& info = stages[int(Shader::SwStage::Compute)];
@@ -296,7 +295,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         .size = sizeof(Shader::PushData),
     };
 
-    uses_push_descriptors = binding < instance.MaxPushDescriptors();
+    SelectDescriptorLayout(binding, std::span<const vk::DescriptorSetLayoutBinding>{bindings.data(),bindings.size()});
     const auto flags = uses_push_descriptors
                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
                            : vk::DescriptorSetLayoutCreateFlagBits{};
@@ -412,7 +411,7 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         const char* float_retry = std::getenv("GOW3_QUALCOMM_FLOAT_CONTROLS_RETRY");
         if (!(float_retry && float_retry[0] == '0') &&
             TryQualcommFloatControlVariant(device, compute_pipeline_ci,
-                                          info_.pgm_hash, pipe)) {
+                                          info_.pgm_hash, compute_key.value, pipe,fresh_spirv)) {
             pipeline_result = vk::Result::eSuccess;
         }
     }
@@ -420,9 +419,96 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         const char* image_retry = std::getenv("GOW3_QUALCOMM_IMAGE1D_RETRY");
         if (!(image_retry && image_retry[0] == '0') &&
             TryQualcommNarrowImage1DVariant(device, compute_pipeline_ci,
-                                            info_.pgm_hash, pipe)) {
+                                            info_.pgm_hash, compute_key.value, pipe,fresh_spirv)) {
             pipeline_result = vk::Result::eSuccess;
         }
+    }
+    if (pipeline_result == vk::Result::eErrorUnknown && retry_enabled &&
+        info_.pgm_hash == 0x4a705408ull) {
+        std::vector<u32> original, smaller, no_read;
+        if (LoadRecoverySpirv(device,module,info_.pgm_hash,compute_key.value,original,fresh_spirv) &&
+            QualcommTLOUWorkgroup::Reduce(original, smaller)) {
+            // Keep 2D coordinates. Remove only the demonstrably unused read capability.
+            if (QualcommImage1DCompat::DropUnusedImageReadCapability(smaller,no_read))
+                smaller=std::move(no_read);
+            const vk::ShaderModuleCreateInfo mi{
+                .codeSize=smaller.size()*sizeof(u32),.pCode=smaller.data()};
+            auto [mr,sm]=device.createShaderModuleUnique(mi);
+            if (mr==vk::Result::eSuccess) {
+                auto ci=compute_pipeline_ci;ci.stage.module=*sm;
+                auto [pr,p]=device.createComputePipelineUnique(vk::PipelineCache{},ci);
+                if (pr==vk::Result::eSuccess) {
+                    pipe=std::move(p);pipeline_result=pr;
+                    std::fprintf(stderr,"Qualcomm compute recovered: exact 32x2 / 16 Y-slice workgroup, 2D output preserved\n");
+                } else std::fprintf(stderr,"Qualcomm 32x2 workgroup rejected: %s\n",vk::to_string(pr).c_str());
+            }
+        }
+    }
+    if (pipeline_result == vk::Result::eErrorUnknown && retry_enabled &&
+        info_.pgm_hash == 0x4a705408ull) {
+        std::vector<u32> original, lowered;
+        if (LoadRecoverySpirv(device,module,info_.pgm_hash,compute_key.value,original,fresh_spirv)) {
+            for (bool small : {false,true}) {
+                if (!QualcommTLOUU32::Lower(original,lowered,small)) continue;
+                const vk::ShaderModuleCreateInfo mi{
+                    .codeSize=lowered.size()*sizeof(u32),.pCode=lowered.data()};
+                auto [mr,sm]=device.createShaderModuleUnique(mi);
+                if (mr!=vk::Result::eSuccess) {
+                    std::fprintf(stderr,"Qualcomm u32 module rejected (%d): %s\n",int(small),vk::to_string(mr).c_str());
+                    continue;
+                }
+                auto ci=compute_pipeline_ci;ci.stage.module=*sm;
+                // Exact shader has no subgroup instructions; native width is fine.
+                ci.stage.pNext=nullptr;
+                auto [pr,p]=device.createComputePipelineUnique(vk::PipelineCache{},ci);
+                if (pr==vk::Result::eSuccess) {
+                    pipe=std::move(p);pipeline_result=pr;
+                    std::fprintf(stderr,"Qualcomm compute recovered: exact u32 partial products, small=%d\n",int(small));
+                    break;
+                }
+                std::fprintf(stderr,"Qualcomm u32 partial-products variant rejected small=%d: %s\n",int(small),vk::to_string(pr).c_str());
+            }
+        }
+    }
+    if (pipeline_result == vk::Result::eErrorUnknown && retry_enabled &&
+        info_.pgm_hash == 0x71859bbbull) {
+        std::vector<u32> original, lowered;
+        if (LoadRecoverySpirv(device,module,info_.pgm_hash,compute_key.value,original,fresh_spirv) &&
+            QualcommTLOULds32::Lower(original,lowered)) {
+            const vk::ShaderModuleCreateInfo mi{
+                .codeSize=lowered.size()*sizeof(u32),.pCode=lowered.data()};
+            auto [mr,sm]=device.createShaderModuleUnique(mi);
+            if(mr==vk::Result::eSuccess) {
+                auto ci=compute_pipeline_ci;ci.stage.module=*sm;
+                auto [pr,p]=device.createComputePipelineUnique(vk::PipelineCache{},ci);
+                if(pr==vk::Result::eSuccess){
+                    pipe=std::move(p);pipeline_result=pr;
+                    std::fprintf(stderr,"Qualcomm compute recovered: unified LDS32, 69 wide accesses, 7 barriers, 3 atomics preserved\n");
+                }else std::fprintf(stderr,"Qualcomm unified LDS32 pipeline rejected: %s\n",vk::to_string(pr).c_str());
+            }else std::fprintf(stderr,"Qualcomm unified LDS32 module rejected: %s\n",vk::to_string(mr).c_str());
+        }else std::fprintf(stderr,"Qualcomm unified LDS32: capture mismatch, no modification\n");
+    }
+    // Preserve both proven exact recoveries above. The next failing shader
+    // 0xecb2dd combines the same two instruction classes. Handle the classes,
+    // not just the hash, after an actual Qualcomm compiler rejection.
+    if (pipeline_result == vk::Result::eErrorUnknown && retry_enabled) {
+        std::vector<u32> original,lowered;
+        QualcommTLOULegalize::Stats stats;
+        if (LoadRecoverySpirv(device,module,info_.pgm_hash,compute_key.value,original,fresh_spirv) &&
+            QualcommTLOULegalize::Lower(original,lowered,stats)) {
+            const vk::ShaderModuleCreateInfo mi{
+                .codeSize=lowered.size()*sizeof(u32),.pCode=lowered.data()};
+            auto [mr,sm]=device.createShaderModuleUnique(mi);
+            if(mr==vk::Result::eSuccess) {
+                auto ci=compute_pipeline_ci;ci.stage.module=*sm;
+                auto [pr,p]=device.createComputePipelineUnique(vk::PipelineCache{},ci);
+                if(pr==vk::Result::eSuccess){
+                    pipe=std::move(p);pipeline_result=pr;
+                    std::fprintf(stderr,"Qualcomm compute recovered: structural u32/LDS legalizer shader=%016llx mul=%u extended=%u load=%u store=%u barriers=%u atomics=%u\n",
+                        static_cast<unsigned long long>(info_.pgm_hash),stats.multiply,stats.extended,stats.lds_load,stats.lds_store,stats.barriers,stats.atomics);
+                }else std::fprintf(stderr,"Qualcomm structural u32/LDS legalizer rejected: %s\n",vk::to_string(pr).c_str());
+            }else std::fprintf(stderr,"Qualcomm structural u32/LDS module rejected: %s\n",vk::to_string(mr).c_str());
+        }else std::fprintf(stderr,"Qualcomm structural u32/LDS legalizer: unsupported instruction/layout, unchanged\n");
     }
     if (pipeline_result != vk::Result::eSuccess) {
         if (qualcomm) CaptureQualcommComputeFailure(info_.pgm_hash, compute_key.value);

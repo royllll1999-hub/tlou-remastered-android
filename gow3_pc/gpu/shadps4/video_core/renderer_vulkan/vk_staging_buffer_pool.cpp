@@ -32,6 +32,16 @@ constexpr u64 RING_IDLE_FRAMES = 3000;
 constexpr u64 VRAM_RING_IDLE_FRAMES = 600;
 constexpr u64 LARGE_IDLE_FRAMES = 3000;
 constexpr u64 PREWARM_BLOCKS = 8;
+// Only enabled by the 8 GiB A6xx launcher policy. Idle allocations must
+// obey the graphics timeline before VMA destroys their buffers.
+const u64 low_memory_idle_frames = [] {
+    const char* value = std::getenv("GOW3_STAGING_IDLE_FRAMES");
+    return value ? std::clamp<u64>(std::strtoull(value, nullptr, 10), 16, 3000) : 3000;
+}();
+const u64 low_memory_idle_limit = [] {
+    const char* value = std::getenv("GOW3_STAGING_IDLE_LIMIT_MB");
+    return value ? std::min<u64>(std::strtoull(value, nullptr, 10), 2048) * 1_MB : ~u64{0};
+}();
 constexpr u64 LARGE_MIN_GRANULARITY = 64_KB;
 constexpr u64 BLOCK_SIZE = 16_MB;
 
@@ -39,6 +49,37 @@ u64 RoundAllocationSize(u64 size) {
     const u64 step = std::max(std::bit_floor(size) / 4, LARGE_MIN_GRANULARITY);
     return Common::AlignUp(size, step);
 }
+
+// All candidates in one scan share the same timeline. Sample the driver at
+// most once, when we first see an eligible submitted buffer whose completion
+// is unknown. A buffer that completes later can be considered on the next scan.
+class StagingCompletion {
+public:
+    explicit StagingCompletion(Scheduler& scheduler)
+        : semaphore{*scheduler.GetWorkSemaphore()}, current{scheduler.CurrentTick()},
+          completed{semaphore.KnownGpuTick()} {}
+
+    bool IsFree(u64 tick) {
+        if (tick <= completed) {
+            return true;
+        }
+        if (tick >= current) {
+            return false;
+        }
+        if (!refreshed) {
+            semaphore.Refresh();
+            completed = semaphore.KnownGpuTick();
+            refreshed = true;
+        }
+        return tick <= completed;
+    }
+
+private:
+    Semaphore& semaphore;
+    const u64 current;
+    u64 completed;
+    bool refreshed = false;
+};
 
 /// gow3 21 Oct 2026 (GPU worker): time of a staging allocation (Gow3Stats::t_staging, the Stall
 /// lines' "staging"); allocations over 2 ms are logged (the first 64).
@@ -168,15 +209,19 @@ StagingBufferRef StagingBufferPool::RequestLarge(u64 size, MemoryType type, bool
     auto& cache = large_caches[u32(type)];
     const u64 max_size = std::max(size + size / 4, RoundAllocationSize(size));
 
+    StagingCompletion completion{scheduler};
     LargeBuffer* best{};
+    u64 best_size = max_size;
     for (LargeBuffer& entry : cache) {
         const u64 entry_size = entry.buffer->SizeBytes();
-        if (entry.held || entry_size < size || entry_size > max_size ||
-            !scheduler.IsFree(entry.tick)) {
+        if (entry.held || entry_size < size || entry_size > best_size ||
+            (best && entry_size == best_size) || !completion.IsFree(entry.tick)) {
             continue;
         }
-        if (!best || entry_size < best->buffer->SizeBytes()) {
-            best = &entry;
+        best = &entry;
+        best_size = entry_size;
+        if (best_size == size) {
+            break;
         }
     }
 
@@ -223,7 +268,8 @@ void StagingBufferPool::TickFrame() {
     for (u32 type = 0; type < rings.size(); ++type) {
         const bool vram = type == u32(MemoryType::DeviceLocal);
         TrimRing(rings[type], vram ? keep_vram_blocks : keep_blocks,
-                 vram ? VRAM_RING_IDLE_FRAMES : RING_IDLE_FRAMES);
+                 std::min<u64>(vram ? VRAM_RING_IDLE_FRAMES : RING_IDLE_FRAMES,
+                               low_memory_idle_frames));
     }
     for (auto& cache : large_caches) {
         TrimLarge(cache);
@@ -254,10 +300,11 @@ void StagingBufferPool::TickFrame() {
 
 void StagingBufferPool::TrimRing(Ring& ring, u64 keep, u64 idle_frames) {
     auto& blocks = ring.blocks;
+    StagingCompletion completion{scheduler};
     for (size_t i = blocks.size(); i-- > 0;) {
         const Block& block = blocks[i];
         if (blocks.size() <= keep || frame - block.last_used_frame < idle_frames ||
-            !scheduler.IsFree(block.buffer->LastTick())) {
+            !completion.IsFree(block.buffer->LastTick())) {
             continue;
         }
         blocks.erase(blocks.begin() + i);
@@ -273,9 +320,22 @@ void StagingBufferPool::TrimRing(Ring& ring, u64 keep, u64 idle_frames) {
 }
 
 void StagingBufferPool::TrimLarge(std::vector<LargeBuffer>& cache) {
-    std::erase_if(cache, [this](const LargeBuffer& entry) {
-        return !entry.pinned && !entry.held && frame - entry.last_used_frame >= LARGE_IDLE_FRAMES &&
-               scheduler.IsFree(entry.tick);
+    u64 total = 0;
+    for (const auto& entry : cache) total += entry.buffer->SizeBytes();
+    StagingCompletion completion{scheduler};
+    std::erase_if(cache, [this, &total, &completion](const LargeBuffer& entry) {
+        if (entry.pinned || entry.held) return false;
+        // Bound cached staging occupancy on Adreno 640 even during continuous
+        // streaming: idle buffers beyond 32 MiB retire after at least 16 frames.
+        // Live GPU reads/writes, pinned allocations and deferred readbacks remain.
+        const bool over_budget = total > low_memory_idle_limit;
+        const u64 age = frame - entry.last_used_frame;
+        if (age < (over_budget ? 16 : std::min<u64>(LARGE_IDLE_FRAMES, low_memory_idle_frames)) ||
+            !completion.IsFree(entry.tick)) {
+            return false;
+        }
+        total -= entry.buffer->SizeBytes();
+        return true;
     });
 }
 

@@ -1825,10 +1825,20 @@ void TextureCache::GarbageCollectImages() {
         }();
         if (instance.IsIntegrated() || forced_budget || !startup_rule) {
             const u64 budget = forced_budget ? forced_budget : instance.GetDeviceMemoryBudgetNow();
-            if (budget != 0) {
-                trigger_gc_memory = budget / 10 * 7;
-                pressure_gc_memory = budget / 100 * 85;
-                critical_gc_memory = budget / 100 * 95;
+            // Adreno 6xx (8 GiB) had a 3.5 GiB dynamic Turnip budget while
+            // image usage was already ~4 GiB. Keep a physical headroom margin
+            // for newly created dense buffers; the renderer still queries the
+            // actual Vulkan budget and never modifies the guest PS4 pool.
+            static const u64 headroom = [] {
+                const char* env = std::getenv("GOW3_GC_HEADROOM_MB");
+                return env ? std::min<u64>(std::strtoull(env, nullptr, 10), 1024) << 20 : 0;
+            }();
+            const u64 effective_budget = budget > headroom + 512_MB
+                                       ? budget - headroom : budget;
+            if (effective_budget != 0) {
+                trigger_gc_memory = effective_budget / 10 * 7;
+                pressure_gc_memory = effective_budget / 100 * 85;
+                critical_gc_memory = effective_budget / 100 * 95;
             }
         }
         reading_above_trigger = total_used_memory >= trigger_gc_memory;
@@ -1856,9 +1866,26 @@ void TextureCache::GarbageCollectImages() {
     const auto configure = [&](bool allow_aggressive) {
         pressured = total_used_memory >= pressure_gc_memory;
         aggresive = allow_aggressive && total_used_memory >= critical_gc_memory;
-        ticks_to_destroy = aggresive ? 160 : pressured ? 80 : 16;
+        // The generic cache protects 160 frames even at CRITICAL pressure,
+        // which is backwards on an 8 GiB A6xx shared Vulkan heap: logs showed
+        // 3.2 GiB used against only 2.6 GiB pressure and 0 images evicted.
+        // Keep the generic policy on other GPUs; the A6xx opt-in selects more
+        // recent *unused* images when a critical budget is exceeded. Image
+        // destruction still uses the GPU-safe deferred path in DeleteImage.
+        static const bool a6xx_early_gc = [] {
+            // Memory pressure is a RAM-class policy, not an Adreno-specific
+            // behavior. Preserve the legacy name for upgraded installations.
+            const char* env = std::getenv("GOW3_GC_LOW_RAM_EARLY");
+            if (!env) env = std::getenv("GOW3_GC_A6XX_EARLY");
+            return env && env[0] == '1';
+        }();
+        ticks_to_destroy = a6xx_early_gc
+            ? (aggresive ? 4 : pressured ? 12 : 16)
+            : (aggresive ? 160 : pressured ? 80 : 16);
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
-        num_deletions = aggresive ? 40 : pressured ? 20 : 10;
+        num_deletions = a6xx_early_gc
+            ? (aggresive ? 96 : pressured ? 32 : 10)
+            : (aggresive ? 40 : pressured ? 20 : 10);
     };
     const auto clean_up = [&](ImageId image_id) {
         if (num_deletions == 0) {

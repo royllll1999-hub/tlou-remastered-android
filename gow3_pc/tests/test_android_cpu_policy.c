@@ -40,6 +40,7 @@ int main(void) {
     assert(CPU_COUNT(&for_gpu)==2 && CPU_ISSET(7,&for_gpu) && CPU_ISSET(6,&for_gpu));
     assert(CPU_COUNT(&for_draw)==2 && CPU_ISSET(7,&for_draw) && CPU_ISSET(6,&for_draw));
     assert(!tlou_aot_split_prime_mask("guest main",&primes,&for_gpu));
+    assert(!tlou_aot_split_prime_mask("Vulkan recorder",&primes,&for_gpu));
     assert(!tlou_aot_split_prime_mask("NdJobWorkerThread",&primes,&for_gpu));
     assert(!tlou_aot_split_prime_mask(NULL,&primes,&for_gpu));
     cpu_set_t only_one;CPU_ZERO(&only_one);CPU_SET(6,&only_one);
@@ -49,6 +50,18 @@ int main(void) {
     assert(!tlou_aot_split_prime_enabled()); // FEX mode remains untouched
     assert(!setenv("BB_AOT","/data/local/libtlouaot.so",1));
     assert(tlou_aot_split_prime_enabled());
+    assert(!unsetenv("TLOU_AOT_SPLIT_PRIME"));
+    assert(!setenv("TLOU_AOT_CORTEX_RENDER","1",1));
+    cpu_set_t cortex; CPU_ZERO(&cortex);
+    CPU_SET(4,&cortex);CPU_SET(5,&cortex);CPU_SET(6,&cortex);CPU_SET(7,&cortex);
+    assert(tlou_aot_split_prime_enabled());
+    assert(tlou_aot_split_prime_mask("GPU command",&cortex,&for_gpu));
+    assert(CPU_COUNT(&for_gpu)==4);
+    assert(tlou_aot_split_prime_mask("Vulkan recorder",&cortex,&for_draw));
+    assert(CPU_COUNT(&for_draw)==4);
+    assert(!tlou_aot_split_prime_mask("NdJobWorkerThread",&cortex,&for_gpu));
+    assert(!tlou_aot_split_prime_mask("GPU command",&only_one,&for_gpu));
+    assert(!unsetenv("TLOU_AOT_CORTEX_RENDER"));
     assert(!unsetenv("BB_AOT"));assert(!unsetenv("TLOU_AOT_SPLIT_PRIME"));
     cpu_set_t set,roundtrip;char text[CPU_SETSIZE*6];
     CPU_ZERO(&set);CPU_SET(2,&set);CPU_SET(CPU_SETSIZE-1,&set);
@@ -75,5 +88,16 @@ int main(void) {
     tlou_cpu_policy_apply(NULL,0);assert(!sched_getaffinity(0,sizeof(actual),&actual));assert(!memcmp(&actual,&original,sizeof(actual)));
     assert(!setenv("TLOU_FAST_RENDER_CORES","0",1));tlou_cpu_policy_apply(NULL,1);
     assert(!sched_getaffinity(0,sizeof(actual),&actual));assert(!memcmp(&actual,&original,sizeof(actual)));
+    // Cortex helper restore must also work when the legacy flag is OFF.
+    assert(!setenv("BB_AOT","/data/local/libtlouaot.so",1));
+    assert(!setenv("TLOU_AOT_CORTEX_RENDER","1",1));
+    cpu_set_t narrow; CPU_ZERO(&narrow); CPU_SET(first,&narrow);
+    if (!sched_setaffinity(0,sizeof(narrow),&narrow)) {
+        pthread_t thread; void *result=(void *)1;
+        assert(!pthread_create(&thread,NULL,restore_worker,&original));
+        assert(!pthread_join(thread,&result)); assert(!result);
+    }
+    assert(!sched_setaffinity(0,sizeof(original),&original));
+    assert(!unsetenv("TLOU_AOT_CORTEX_RENDER")); assert(!unsetenv("BB_AOT"));
     puts("android-cpu-policy: topology, restricted mask, missing metadata, inheritance, restore and OFF passed");
 }

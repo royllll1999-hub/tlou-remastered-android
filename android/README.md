@@ -1,6 +1,6 @@
 # Android build and validation
 
-**Current release: v0.1, ARM64 Bionic / FEX / Vulkan.** APK builds and Android
+**Current release: v0.2.1, native ARM64 AOT / Bionic / Vulkan.** APK builds and Android
 gameplay have been tested; this is no longer an unbuilt integration stage.
 User installation and compatibility: [English](../README.md) /
 [Português](../README.pt-BR.md). See [release notes](../RELEASE_NOTES.md).
@@ -71,7 +71,7 @@ gradle -p android-launcher :app:testReleaseUnitTest :app:lintVitalRelease
 The Java tests require Android SDK setup. The final APK validation is:
 
 ```sh
-python3 android/bionic/check_tools_apk.py out/release/TheLastOfUsRemastered-Android-v0.1-arm64.apk
+python3 android/bionic/check_tools_apk.py out/release/TheLastOfUsRemastered-Android-v0.2.1-arm64.apk
 ```
 
 The validated executable profile is SHA-256 checked and every patch requires

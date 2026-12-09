@@ -75,21 +75,33 @@ static inline int tlou_cpu_policy_enabled(void) {
  * The toggle name is retained for saved preference/ABI compatibility; both
  * critical threads can migrate across allowed PRIME cores. Workers are never
  * narrowed by this option, and FEX is unchanged. */
+static inline int tlou_aot_cortex_render_enabled(void) {
+    const char *flag=getenv("TLOU_AOT_CORTEX_RENDER");
+    const char *aot=getenv("BB_AOT");
+    return aot && *aot && flag && !strcmp(flag,"1");
+}
 static inline int tlou_aot_split_prime_enabled(void) {
     const char *value=getenv("TLOU_AOT_SPLIT_PRIME");
     const char *aot=getenv("BB_AOT");
-    return aot && *aot && value && !strcmp(value,"1");
+    return (aot && *aot && value && !strcmp(value,"1")) || tlou_aot_cortex_render_enabled();
 }
 static inline int tlou_aot_split_prime_mask(const char *role,
                                             const cpu_set_t *fast,
                                             cpu_set_t *out) {
-    if (!role || !fast || !out || CPU_COUNT(fast)!=2) return 0;
+    if (!role || !fast || !out) return 0;
+    const int count=CPU_COUNT(fast);
+    if (tlou_aot_cortex_render_enabled() ? count<2 : count!=2) return 0;
     // TLOU log 2(5): draw pinned to CPU6 coincided with 56.9 -> 32.8
     // flips/s, while GPU command dropped to ~38% and recorder stayed ~63%.
     // Exclusive masks make CPU6 a serial bottleneck even when CPU7 is free.
     // Both critical threads may use both PRIME cores; kernel schedules each
     // runnable thread. Never include cores outside the original launch mask.
-    if (strcmp(role,"GPU command") && strcmp(role,"draw recording")) return 0;
+    // The VkRecorder is a different thread from optional DrawPipe Stage B.
+    // On the six-allowed-core Cortex capture Stage B was absent, but Vulkan
+    // recorder consumed ~37% of one core and host-copy waits reached 715 ms/5 s.
+    // Keep the older Oryon role set unchanged.
+    if (strcmp(role,"GPU command") && strcmp(role,"draw recording") &&
+        !(tlou_aot_cortex_render_enabled() && !strcmp(role,"Vulkan recorder"))) return 0;
     *out = *fast;
     return 1;
 }
@@ -150,8 +162,11 @@ static inline void tlou_cpu_policy_apply(const char *role,int critical) {
     cpu_set_t prime_choice;
     const int split_role=split && tlou_aot_split_prime_mask(role,&fast,&prime_choice);
     if(split_role) wanted=prime_choice;
-    // Do not pin guest-main/worker/helper threads when only split mode is on.
-    if(!legacy && !split_role)return;
+    // On Cortex, children created by a narrowed render thread inherit that
+    // mask. Restore the original allowed set for every helper/guest role
+    // that invokes the policy, otherwise the fast cores get oversubscribed.
+    // Preserve the existing Oryon-only policy.
+    if(!legacy && !split_role && !tlou_aot_cortex_render_enabled())return;
     CPU_AND(&wanted,&wanted,&baseline);
     if (!CPU_COUNT(&wanted) || sched_getaffinity(0,sizeof(current),&current)) return;
     int result=0;

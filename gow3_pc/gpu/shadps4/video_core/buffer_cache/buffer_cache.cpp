@@ -507,19 +507,89 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     AmdGpu::g_read_wait_label = [](uintptr_t address) {
         return wait_label_cache->ReadWaitLabel(static_cast<VAddr>(address));
     };
+    // Real Vulkan sparse arenas need BOTH features and a queue advertising
+    // VK_QUEUE_SPARSE_BINDING_BIT. Turnip on Android KGSL can create a sparse
+    // VkBuffer but cannot bind it (vkQueueBindSparse -> DEVICE_LOST).
+    // Use fully backed, small standard buffers instead of calling an unsupported queue.
+#ifdef __ANDROID__
+    if (instance.GetDriverID() == vk::DriverId::eQualcommProprietary) {
+        gpu_write_window_shift = 16;
+        std::printf("TLOU Qualcomm producer history: 64 KiB large-write windows (previously 1 MiB)\n");
+    }
+#endif
+    const auto sparse_features = instance.GetPhysicalDevice().getFeatures();
+    const auto sparse_families = instance.GetPhysicalDevice().getQueueFamilyProperties();
+    const bool has_sparse_queue = std::ranges::any_of(sparse_families, [](const auto& family) {
+        return family.queueCount != 0 &&
+               bool(family.queueFlags & vk::QueueFlagBits::eSparseBinding);
+    });
+    dense_arenas = !sparse_features.sparseBinding ||
+                   !sparse_features.sparseResidencyBuffer || !has_sparse_queue;
+    if (dense_arenas) {
+        std::printf("GPU: no sparse-residency queue; using VMA-backed dense "
+                    "buffer arenas with full-span page merging (no vkQueueBindSparse)\n");
+        std::fflush(stdout);
+    }
+    // Android A6xx Turnip can return VK_ERROR_OUT_OF_DEVICE_MEMORY directly from
+    // vkCreateBuffer when creating a 4-8 GiB *sparse* arena. The sparse buffer
+    // reserves GPU virtual address space even before any VkDeviceMemory is bound.
+    // Keep the original size unless the launcher explicitly selects smaller
+    // power-of-two arena pages for its 8 GiB A6xx low-memory profile.
+    u64 requested_arena_page_size = u64{1} << MAX_ARENA_PAGE_BITS;
+    if (const char* env = std::getenv("GOW3_ARENA_PAGE_MB")) {
+        if (std::string_view{env} == "512") {
+            requested_arena_page_size = u64{1} << 29;
+        } else if (std::string_view{env} == "1024") {
+            requested_arena_page_size = u64{1} << 30;
+        } else if (std::string_view{env} == "2048") {
+            requested_arena_page_size = u64{1} << 31;
+        }
+    }
+    if (dense_arenas) {
+        // Ordinary VkBuffers commit their entire virtual range on KGSL.
+        // 64 MiB pages wasted substantial RAM on A640 (last log: 107 arena
+        // objects, 3.2+ GiB Vulkan usage). The opt-in A6xx profile uses
+        // 16 MiB while GetDenseArena merges ANY number of adjacent pages
+        // for legal contiguous accesses and keeps all BDA entries coherent.
+        // Other devices remain at the previously working 64 MiB default.
+        u64 dense_page_mib = 64;
+        if (const char* env = std::getenv("GOW3_DENSE_ARENA_PAGE_MB")) {
+            const std::string_view page{env};
+            if (page == "16") dense_page_mib = 16;
+            else if (page == "32") dense_page_mib = 32;
+            else if (page == "64") dense_page_mib = 64;
+        }
+        requested_arena_page_size =
+            std::min<u64>(requested_arena_page_size, dense_page_mib << 20);
+    }
     while (arena_page_bits > MIN_ARENA_PAGE_BITS &&
-           (u64{2} << arena_page_bits) > instance.GetMaxBufferSize()) {
+           ((u64{2} << arena_page_bits) > instance.GetMaxBufferSize() ||
+            (u64{1} << arena_page_bits) > requested_arena_page_size)) {
         --arena_page_bits;
     }
     arena_page_size = u64{1} << arena_page_bits;
+    if (requested_arena_page_size != (u64{1} << MAX_ARENA_PAGE_BITS)) {
+        if (dense_arenas) {
+            std::printf("GPU: dense arena page=%llu MiB, max merged object limited "
+                        "by Vulkan maxBufferSize (guest direct memory unchanged)\n",
+                        static_cast<unsigned long long>(arena_page_size >> 20));
+        } else {
+            std::printf("GPU: sparse buffer arena page=%llu MiB, merged maximum=%llu MiB "
+                        "(GOW3_ARENA_PAGE_MB; guest direct memory unchanged)\n",
+                        static_cast<unsigned long long>(arena_page_size >> 20),
+                        static_cast<unsigned long long>((arena_page_size * 2) >> 20));
+        }
+        std::fflush(stdout);
+    }
     num_arena_pages = u64{1} << (ADDRESS_SPACE_BITS - arena_page_bits);
     if (arena_page_bits != MAX_ARENA_PAGE_BITS) {
         LOG_INFO(Render_Vulkan, "Buffer arenas of {} MiB (driver buffer limit {} MiB)",
                  arena_page_size >> 20, instance.GetMaxBufferSize() >> 20);
     }
     const vk::BufferCreateInfo probe_ci = {
-        .flags =
-            vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency,
+        .flags = dense_arenas ? vk::BufferCreateFlags{} :
+                                  vk::BufferCreateFlagBits::eSparseBinding |
+                                  vk::BufferCreateFlagBits::eSparseResidency,
         .size = arena_page_size,
         .usage = ARENA_USAGE,
         .sharingMode = vk::SharingMode::eExclusive,
@@ -529,7 +599,12 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     };
     const auto device = instance.GetDevice();
     const auto reqs = device.getBufferMemoryRequirements(req_info).memoryRequirements;
-    block_size = Common::AlignUp(std::max<u64>(reqs.alignment, MIN_BLOCK_SIZE), reqs.alignment);
+    // Dense probing has smaller alignment than the old sparse buffers. Keep a
+    // 64 KiB logical residency granule so the 1 TiB BDA address table does not
+    // balloon from 128 MiB to 512 MiB on Adreno.
+    block_size = Common::AlignUp(
+        std::max<u64>(reqs.alignment, dense_arenas ? u64{64} << 10 : MIN_BLOCK_SIZE),
+        reqs.alignment);
     ASSERT_MSG(std::popcount(block_size) == 1, "Sparse block size {} is not a power of 2",
                block_size);
     block_shift = std::bit_width(block_size) - 1;
@@ -642,7 +717,8 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
             scheduler.EnableHostReadBarrier();
         }
     }
-    if (const char* env = std::getenv("GOW3_RESIDENCY_CHUNKS"); !(env && env[0] == '0')) {
+    if (const char* env = std::getenv("GOW3_RESIDENCY_CHUNKS");
+        !dense_arenas && !(env && env[0] == '0')) {
         residency_pool = std::make_unique<ResidencyPool>(instance.GetDevice(),
                                                          arena_memory_type_index, arena_host_mapped);
     }
@@ -657,6 +733,9 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     // Diagnostics: name the arena and guest address of a GPU fault address.
     Vulkan::g_describe_gpu_address = [this](u64 gpu_address) {
         for (const Buffer& arena : arenas) {
+            // Superseded dense VkBuffers remain as address-stable deque entries
+            // after their VMA allocations have been reclaimed.
+            if (!arena.Handle()) continue;
             const u64 base = arena.BufferDeviceAddress();
             if (gpu_address < base || gpu_address >= base + arena.SizeBytes()) {
                 continue;
@@ -1800,7 +1879,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
             bits |= GpuBytesInFlight(page) ? 16 : 0;
             {
                 std::shared_lock lock{gpu_ranges_mutex};
-                const auto it = gpu_write_window_tick.find(page >> 20);
+                const auto it = gpu_write_window_tick.find(page >> gpu_write_window_shift);
                 const auto small = gpu_write_page_tick.find(page >> 12);
                 const u64 tick = std::max(it != gpu_write_window_tick.end() ? it->second : 0,
                                           small != gpu_write_page_tick.end() ? small->second : 0);
@@ -1880,7 +1959,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
 
 u64 BufferCache::CopyMappedReadbackPieces(std::span<const DownloadPiece> pending,
                                                u64 total_size_bytes, u64 max_bytes,
-                                               size_t primary_pieces, u64* hot_published) {
+                                               size_t primary_pieces, u64* hot_published, bool completed_only) {
     if (primary_pieces > pending.size() && hot_published) return 0;
     const auto coherent = vk::MemoryPropertyFlagBits::eHostCoherent;
     if (arena_host_mapped && scheduler.host_read_barrier &&
@@ -1900,19 +1979,25 @@ u64 BufferCache::CopyMappedReadbackPieces(std::span<const DownloadPiece> pending
                     return {it->mapped + it->offset + (address - base), end - address};
                 }, [this](u64 page) {
                     u64 tick = 0;
-                    if (const auto w = gpu_write_window_tick.find(page >> 8); w != gpu_write_window_tick.end())
+                    if (const auto w = gpu_write_window_tick.find(page >> (gpu_write_window_shift - 12)); w != gpu_write_window_tick.end())
                         tick = w->second;
                     if (const auto p = gpu_write_page_tick.find(page); p != gpu_write_page_tick.end())
                         tick = std::max(tick, p->second);
                     return tick;
                 }, max_bytes);
         }(); // release the cache history lock before Wait can submit callbacks
-        if (plan) {
+        if (plan && (!completed_only ||
+                     (plan->tick < current_tick &&
+                      scheduler.GetWorkSemaphore()->IsFree(plan->tick)))) {
             // Both paths wait for the exact same producer tick and call the same
             // guest-byte merger. Only the temporary snapshot allocation differs.
             const auto copy_and_publish = [&](std::span<u8> snapshot) -> bool {
                 if (!CopyMappedReadback(*plan, snapshot,
-                    [this](u64 tick) { scheduler.Wait(tick); })) return false;
+                    [this, completed_only](u64 tick) {
+                        // completed_only was proved above using the monotonic
+                        // cached completion tick. Never submit or query here.
+                        if (!completed_only) scheduler.Wait(tick);
+                    })) return false;
                 // Strict late guard for speculative SRT pieces. The CPU can write
                 // while the thread waits for the GPU; only an actually requested
                 // range may use the ordinary guest-byte merger unconditionally.
@@ -1981,6 +2066,62 @@ u64 BufferCache::CopyMappedReadbackPieces(std::span<const DownloadPiece> pending
     return 0;
 }
 
+void BufferCache::RememberSrtRead(VAddr address, u64 size) {
+    if (!address || !size || size > 512 || (address & 4095) + size > 4096)
+        return;
+    for (auto& entry : srt_prefetch_history) {
+        if (entry.address == address && entry.bytes == size) {
+            if (entry.hits < 255) ++entry.hits;
+            return;
+        }
+    }
+    srt_prefetch_history[srt_prefetch_next++ % srt_prefetch_history.size()] =
+        {address, size, 1};
+}
+
+void BufferCache::PrefetchCompletedSrt() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const char* env = std::getenv("TLOU_SRT_COMPLETED_PREFETCH");
+        return env && env[0] == '1';
+    }();
+    if (!enabled || !arena_host_mapped || !scheduler.host_read_barrier) return;
+    const u64 complete = scheduler.GetWorkSemaphore()->KnownGpuTick();
+    if (!complete || complete == srt_prefetch_tick) return;
+    srt_prefetch_tick = complete;
+    // At most two candidates per already-observed completion. A miss
+    // performs no GPU wait, submission, staging allocation or page change.
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto entry = srt_prefetch_history[srt_prefetch_scan++ %
+                                               srt_prefetch_history.size()];
+        if (entry.hits < 3 || !IsRangeGpuWrittenShared(entry.address, entry.bytes)) continue;
+        const VAddr page = entry.address & ~VAddr{4095};
+        const u64 writer = FetchableWindowTick(page, false);
+        if (!writer || writer > complete ||
+            memory_tracker->IsRegionCpuModified(page, 4096)) continue;
+        const u64 first = entry.address >> block_shift;
+        const u64 last = (entry.address + entry.bytes - 1) >> block_shift;
+        if (!resident_ranges.Contains(first, last + 1)) continue;
+        const auto* arena = GetArena(first, last);
+        if (!arena) continue;
+        const DownloadPiece piece{arena, entry.address, entry.bytes, 0};
+        u64 published = 0;
+        // primary_pieces=0 makes every byte speculative: the existing late
+        // GPU ownership, CPU dirty, lazy and pending-readback guards apply.
+        CopyMappedReadbackPieces(std::span<const DownloadPiece>{&piece, 1},
+                                 (entry.bytes + 63) & ~u64{63},
+                                 MaxMappedReadbackBytes, 0, &published, true);
+        // Log only the first few successful anticipations for device validation.
+        static u32 reported = 0;
+        if (published && reported < 8) {
+            ++reported;
+            std::printf("TLOU completed SRT prefetch: %llu bytes at tick %llu\n",
+                        (unsigned long long)published, (unsigned long long)writer);
+        }
+    }
+#endif
+}
+
 void BufferCache::DownloadRanges(std::span<const std::pair<VAddr, u64>> ranges, bool hot_srt) {
     std::vector<DownloadPiece> pending;
     u64 total_size_bytes = 0;
@@ -2010,6 +2151,15 @@ void BufferCache::DownloadRanges(std::span<const std::pair<VAddr, u64>> ranges, 
     if (total_size_bytes == 0) {
         return;
     }
+#ifdef __ANDROID__
+    static const bool remember_srt = [] {
+        const char* env = std::getenv("TLOU_SRT_COMPLETED_PREFETCH");
+        return env && env[0] == '1';
+    }();
+    if (hot_srt && remember_srt) {
+        for (const auto& [address, size] : ranges) RememberSrtRead(address, size);
+    }
+#endif
     // Log 20: ~9400 synchronous downloads / 5 s, predominantly small SRT tables.
     // Coherent mapped arenas already expose the source bytes after their writing
     // submission's HOST_READ barrier. Avoid a second GPU copy and an unrelated
@@ -2162,7 +2312,7 @@ void BufferCache::DownloadRanges(std::span<const std::pair<VAddr, u64>> ranges, 
                 u64 tick = 0;
                 if (const auto it = gpu_write_page_tick.find(page); it != gpu_write_page_tick.end())
                     tick = it->second;
-                if (const auto it = gpu_write_window_tick.find(page >> 8);
+                if (const auto it = gpu_write_window_tick.find(page >> (gpu_write_window_shift - 12));
                     it != gpu_write_window_tick.end())
                     tick = std::max(tick, it->second);
                 if (!tick) return 0;  // never prefetch an untracked producer
@@ -2450,7 +2600,15 @@ bool BufferCache::GpuBytesInFlight(VAddr page) {
     std::bitset<4096> covered;
     if (const auto it = page_writes.find(page >> 12); it != page_writes.end()) {
         auto* semaphore = scheduler.GetWorkSemaphore();
-        semaphore->Refresh(); // the cached value lags: finished work would count as running
+        // Only older writes with unknown completion need a driver query.
+        // Writes since the last readback are covered regardless of completion.
+        const u64 current = scheduler.CurrentTick();
+        const bool need_refresh = std::ranges::any_of(it->second, [&](const PageWrite& write) {
+            return write.tick < last_readback_tick && write.tick < current &&
+                   !semaphore->IsFree(write.tick);
+        });
+        if (need_refresh) semaphore->Refresh();
+        else semaphore->NoteAvoidedRefresh();
         for (const auto& write : it->second) {
             // Recorded since the last readback (the next one brings it) or not finished yet.
             if (write.tick >= last_readback_tick || !semaphore->IsFree(write.tick)) {
@@ -2519,15 +2677,31 @@ bool BufferCache::WriteThrough(VAddr address, const void* data, u64 size) {
     }
     // The GPU's copy, in order with the work recorded so far (resident and synchronized first).
     const auto [arena, offset] = ObtainBuffer(address, static_cast<u32>(size), false);
-    const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached, 4);
-    std::memcpy(staging.mapped, data, size);
-    staging.Flush();
-    const vk::BufferCopy copy{
-        .srcOffset = staging.offset,
-        .dstOffset = offset,
-        .size = size,
-    };
-    runtime.CopyBuffer(staging.buffer, arena, std::span{&copy, 1});
+#ifdef __ANDROID__
+    // Exact same guest bytes, same ordering, fewer small staging allocations
+    // and source-range hazard checks for the frequent scalar HLE copies.
+    static const bool inline_words = [] {
+        const char* env = std::getenv("TLOU_SCALAR_INLINE_UPDATE");
+        return !(env && env[0] == '0');
+    }();
+    if (inline_words && size <= 256 && offset % 4 == 0 &&
+        offset <= arena->SizeBytes() && size <= arena->SizeBytes() - offset) {
+        std::array<u32, 64> words;
+        std::memcpy(words.data(), data, size);
+        runtime.InlineWords(arena, offset, std::span<const u32>{words.data(), size / 4});
+    } else
+#endif
+    {
+        const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached, 4);
+        std::memcpy(staging.mapped, data, size);
+        staging.Flush();
+        const vk::BufferCopy copy{
+            .srcOffset = staging.offset,
+            .dstOffset = offset,
+            .size = size,
+        };
+        runtime.CopyBuffer(staging.buffer, arena, std::span{&copy, 1});
+    }
     // Newest value in both views: not GPU data any more; readbacks recorded earlier must not
     // write their older values over it.
     if (gpu_modified_ranges.Intersects(address, size)) {
@@ -2966,7 +3140,7 @@ void BufferCache::RecycleSnapshot(SnapshotBytes& bytes) {
     snapshot_pool.push_back(std::move(bytes));
 }
 
-void BufferCache::DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ranges, bool protect,
+bool BufferCache::DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ranges, bool protect,
                                       bool yield_to_cpu, bool never_protect) {
     last_readback_tick = scheduler.CurrentTick();
     PendingReadback readback;
@@ -2975,7 +3149,7 @@ void BufferCache::DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ran
         VAddr address;
         u64 size;
     };
-    std::vector<Copy> pending;
+    boost::container::small_vector<Copy, 16> pending;
     u64 total_size_bytes = 0;
     for (const auto& [address, size] : ranges) {
         if (size == 0) {
@@ -2994,8 +3168,68 @@ void BufferCache::DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ran
         });
     }
     if (total_size_bytes == 0) {
-        return;
+        return false;
     }
+#ifdef __ANDROID__
+    // Every piece here is a snapshot of the SAME EOP fence: collecting repeated
+    // or adjacent ranges separately copies/protects identical guest bytes twice.
+    // Do not merge across a producer fence, across arenas, or with normal
+    // deferred readbacks. Preserve the exact union, guard and landing policy.
+    if (yield_to_cpu && (protect || never_protect) &&
+        instance.GetDriverID() == vk::DriverId::eQualcommProprietary &&
+        pending.size() > 1) {
+        const size_t old_count = pending.size();
+        const u64 old_bytes = total_size_bytes;
+        size_t written = 0;
+        for (size_t first = 0; first < old_count;) {
+            size_t last = first + 1;
+            while (last < old_count && pending[last].arena == pending[first].arena) ++last;
+            // Only within one contiguous run of the same arena: other source
+            // arenas keep their original relative order and ownership.
+            if (last - first > 1)
+                std::sort(pending.begin() + first, pending.begin() + last,
+                    [](const Copy& a, const Copy& b) { return a.address < b.address; });
+            const size_t run_start = written;
+            for (size_t i = first; i < last; ++i) {
+                const Copy item = pending[i];
+                if (written > run_start) {
+                    Copy& prev = pending[written - 1];
+                    const u64 prev_end = prev.address + prev.size;
+                    const u64 item_end = item.address + item.size;
+                    if (item.address <= prev_end) {
+                        prev.size = std::max(prev_end, item_end) - prev.address;
+                        continue;
+                    }
+                }
+                pending[written++] = item;
+            }
+            first = last;
+        }
+        pending.resize(written);
+        readback.pieces.clear();
+        readback.offsets.clear();
+        total_size_bytes = 0;
+        for (const auto& item : pending) {
+            readback.pieces.emplace_back(item.address, item.size);
+            readback.offsets.push_back(total_size_bytes);
+            total_size_bytes += (item.size + 63) & ~u64(63);
+        }
+        struct CompactStats { u64 calls{}, before{}, after{}, bytes{}; };
+        static thread_local CompactStats stats;
+        static thread_local auto report_time = std::chrono::steady_clock::now();
+        ++stats.calls; stats.before += old_count; stats.after += written;
+        stats.bytes += old_bytes - total_size_bytes;
+        if ((stats.calls & 255u) == 0 &&
+            std::chrono::steady_clock::now() - report_time >= std::chrono::seconds(5)) {
+            std::printf("TLOU Qualcomm EOP compact: calls=%llu pieces=%llu->%llu staging-saved=%llu bytes\n",
+                        (unsigned long long)stats.calls, (unsigned long long)stats.before,
+                        (unsigned long long)stats.after, (unsigned long long)stats.bytes);
+            std::fflush(stdout);
+            stats = {};
+            report_time = std::chrono::steady_clock::now();
+        }
+    }
+#endif
     for (const auto& [address, size] : readback.pieces) {
         readback.span_lo = std::min(readback.span_lo, address);
         readback.span_hi = std::max(readback.span_hi, address + size);
@@ -3061,7 +3295,7 @@ void BufferCache::DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ran
         }
     }
     if (!never_protect && (SafeReadbacks() || protect)) {
-        std::vector<VAddr> pages;
+        boost::container::small_vector<VAddr, 32> pages;
         const auto now = std::chrono::steady_clock::now();
         for (const auto& [address, size] : readback.pieces) {
             if (!protect && open_readback_ranges.Contains(address, size)) {
@@ -3168,6 +3402,7 @@ void BufferCache::DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ran
     pending_readbacks.push_back(std::move(readback));
     ++g_async_readbacks;
     SweepTracking();
+    return true;
 }
 
 void BufferCache::IndexReadbackWindows(const PendingReadback& readback, bool add) {
@@ -4717,6 +4952,16 @@ void BufferCache::SweepTracking() {
     semaphore->Refresh();
     {
         std::unique_lock lock{gpu_ranges_mutex};
+        // Fine history must not retain inactive windows indefinitely.
+        // Only erase completed producers with no dirty GPU bytes anywhere
+        // in their entire window; missing history still uses current tick.
+        if (gpu_write_window_shift == 16) {
+            std::erase_if(gpu_write_window_tick, [&](const auto& entry) {
+                return semaphore->IsFree(entry.second) &&
+                       !gpu_modified_ranges.Intersects(entry.first << gpu_write_window_shift,
+                                                       u64{1} << gpu_write_window_shift);
+            });
+        }
         std::erase_if(gpu_write_page_tick, [&](const auto& entry) {
             return semaphore->IsFree(entry.second) &&
                    !gpu_modified_ranges.Intersects(entry.first << 12, 4096);
@@ -4734,7 +4979,7 @@ void BufferCache::SweepTracking() {
     }
 }
 
-void BufferCache::CompleteReadbacks(bool wait, u64 wait_until) {
+void BufferCache::CompleteReadbacks(bool wait, u64 wait_until, bool force_poll) {
     // Pages of a readback are read-protected once its submission is out: a read fault waits
     // for submitted work only (never for the command buffer this thread is still recording).
     // The GPU recorder polls this path on every draw/dispatch. A queued
@@ -4784,8 +5029,17 @@ void BufferCache::CompleteReadbacks(bool wait, u64 wait_until) {
         return std::chrono::milliseconds(ms > 0 ? ms : 0);
     }();
     auto* semaphore = scheduler.GetWorkSemaphore();
+    bool polled_this_pass = false;
     while (!pending_readbacks.empty()) {
         PendingReadback& readback = pending_readbacks.front();
+#ifdef __ANDROID__
+        // A readback recorded in the current command buffer cannot complete
+        // before submission, for either Android ICD. Forced waits retain the
+        // same submit/land path.
+        if (!wait && readback.tick >= watch_tick) {
+            return;
+        }
+#endif
         if (!wait && lag.count() && std::chrono::steady_clock::now() - readback.queued < lag) {
             return;
         }
@@ -4793,14 +5047,19 @@ void BufferCache::CompleteReadbacks(bool wait, u64 wait_until) {
             if (wait && readback.tick <= wait_until) {
                 scheduler.Wait(readback.tick);
             } else {
-                // Querying the timeline semaphore is an ioctl: once per 16 polls.
-                if (!wait && (++readback_polls & 15) != 0) {
-                    return;
+                // A forced fault/idle poll may query once. The ordinary draw
+                // poll is opportunistic: a stale result can only delay landing,
+                // never authorize it. Mandatory waits above remain exact.
+                if (!wait) {
+                    if (polled_this_pass || (!force_poll && (++readback_polls & 15) != 0))
+                        return;
+                    polled_this_pass = true;
+                    if (force_poll) semaphore->Refresh();
+                    else semaphore->RefreshPoll();
+                } else {
+                    semaphore->Refresh();
                 }
-                semaphore->Refresh();
-                if (!semaphore->IsFree(readback.tick)) {
-                    return;
-                }
+                if (!semaphore->IsFree(readback.tick)) return;
             }
         }
         NoteReadbackLanded(readback.tick);
@@ -4890,11 +5149,15 @@ bool BufferCache::DeferUntilLastReadback(std::function<void()> fn, VAddr label, 
     {
         static std::mutex labels_mutex;
         static std::unordered_map<VAddr, u32> seen;
-        std::scoped_lock lock{labels_mutex};
-        if (seen.size() < 12 && seen[label]++ == 0) {
-            std::printf("Deferred fence: label %#llx (tick %llu)\n", static_cast<unsigned long long>(label),
-                        static_cast<unsigned long long>(pending_readbacks.back().tick));
-            std::fflush(stdout);
+        static std::atomic<bool> labels_complete{false};
+        if (!labels_complete.load(std::memory_order_relaxed)) {
+            std::scoped_lock lock{labels_mutex};
+            if (seen.size() < 12 && seen[label]++ == 0) {
+                std::printf("Deferred fence: label %#llx (tick %llu)\n", static_cast<unsigned long long>(label),
+                            static_cast<unsigned long long>(pending_readbacks.back().tick));
+                std::fflush(stdout);
+            }
+            if (seen.size() >= 12) labels_complete.store(true, std::memory_order_relaxed);
         }
     }
     // (A wrapper is a heap allocation per fence: only with the fault statistics.)
@@ -4969,9 +5232,10 @@ void BufferCache::PollReadbacksNow() {
     if (pending_readbacks.empty()) {
         return;
     }
-    scheduler.GetWorkSemaphore()->Refresh();
+    // Walk the completed prefix first. Query only at the first submitted
+    // unknown tick, instead of querying the back and then querying again.
     readback_polls = 0;
-    CompleteReadbacks(false);
+    CompleteReadbacks(false, ~0ULL, true);
 }
 
 // gow3 18 Oct 2026: a CPU write into a page a pending readback read-protects (the CPU's own data
@@ -5051,6 +5315,7 @@ void BufferCache::UnwatchPage(VAddr page) {
 }
 
 u64 BufferCache::PendingReadbackTick(VAddr address, u64 size, bool newest_only) const {
+    if (!TouchesPendingReadback(address, size)) return 0;
     u64 tick = 0;
     const VAddr end = address + size;
     for (const auto& readback : pending_readbacks) {
@@ -5077,7 +5342,8 @@ u64 BufferCache::RangeTick() const {
 void BufferCache::NoteGpuWriteWindows(VAddr address, u64 size) {
     const u64 tick = scheduler.CurrentTick();
     if (size > 64_KB) {
-        for (u64 window = address >> 20; window <= (address + size - 1) >> 20; ++window) {
+        for (u64 window = address >> gpu_write_window_shift;
+             window <= (address + size - 1) >> gpu_write_window_shift; ++window) {
             gpu_write_window_tick[window] = tick;
         }
         return;
@@ -5100,7 +5366,7 @@ u64 BufferCache::FetchableWindowTick(VAddr page, bool count_refusals) {
     u64 tick = 0;
     {
         std::shared_lock lock{gpu_ranges_mutex};
-        const auto window = gpu_write_window_tick.find(page >> 20);
+        const auto window = gpu_write_window_tick.find(page >> gpu_write_window_shift);
         const auto small = gpu_write_page_tick.find(page >> 12);
         if (window != gpu_write_window_tick.end()) {
             tick = window->second;
@@ -5348,7 +5614,7 @@ bool BufferCache::FetchOldGpuBytes(VAddr page) {
     {
         // A large GPU write into the window still running could cover any byte.
         std::shared_lock lock{gpu_ranges_mutex};
-        const auto window = gpu_write_window_tick.find(page >> 20);
+        const auto window = gpu_write_window_tick.find(page >> gpu_write_window_shift);
         if (window != gpu_write_window_tick.end() && !semaphore->IsFree(window->second)) {
             return false;
         }
@@ -6050,10 +6316,140 @@ void BufferCache::SynchronizeDmaRange(VAddr address, u64 size) {
     });
 }
 
+// Dense Vulkan arenas have no sparse binds on Adreno/KGSL. Allocate the
+// smallest contiguous BO covering a guest access (64 MiB page granularity),
+// and merge *all* intervening old arenas when a request crosses several pages.
+// The previous two-page-only path forced 128 MiB allocations even for tiny
+// buffers and could not support a 64 MiB page size safely.
+const Buffer* BufferCache::GetDenseArena(u64 first_block, u64 last_block) {
+    const u64 first_page = first_block >> blocks_per_arena_page_shift;
+    const u64 last_page = last_block >> blocks_per_arena_page_shift;
+    ASSERT_MSG(first_page <= last_page && last_page < num_arena_pages,
+               "Dense guest buffer outside address space");
+    const auto* existing = address_space[first_page];
+    if (existing) {
+        bool covered = true;
+        for (u64 page = first_page; page <= last_page; ++page) {
+            if (address_space[page] != existing) { covered = false; break; }
+        }
+        if (covered) return existing;
+    }
+
+    u64 begin_page = first_page;
+    u64 end_page = last_page + 1;
+    // Repeatedly include the *full* extent of each intersecting arena.
+    // This avoids partially superseding a previously merged BO and leaving
+    // stale BDA references/duplicate residency after a multi-page merge.
+    bool expanded;
+    do {
+        expanded = false;
+        for (u64 page = begin_page; page < end_page; ++page) {
+            const Buffer* old = address_space[page];
+            if (!old) continue;
+            const u64 old_begin = old->cpu_addr >> arena_page_bits;
+            const u64 old_end = (old->cpu_addr + old->size_bytes) >> arena_page_bits;
+            ASSERT_MSG(old_begin < old_end && old_end <= num_arena_pages,
+                       "Dense source arena outside address map");
+            if (old_begin < begin_page) { begin_page = old_begin; expanded = true; }
+            if (old_end > end_page) { end_page = old_end; expanded = true; }
+        }
+    } while (expanded);
+    const u64 base_address = begin_page << arena_page_bits;
+    const u64 bytes = (end_page - begin_page) << arena_page_bits;
+    ASSERT_MSG(bytes && bytes <= instance.GetMaxBufferSize(),
+               "Dense guest range exceeds maximum Vulkan buffer size");
+
+    std::vector<const Buffer*> old_arenas;
+    for (u64 page = begin_page; page < end_page; ++page) {
+        const Buffer* old = address_space[page];
+        if (old && std::ranges::find(old_arenas, old) == old_arenas.end()) {
+            old_arenas.push_back(old);
+        }
+    }
+    auto* result = &arenas.emplace_back(instance, base_address, bytes, MemoryType::HostUncached);
+    Gow3Stats::arena_memory_bytes += bytes;
+
+    if (!old_arenas.empty()) {
+        struct Source {
+            const Buffer* buffer;
+            std::vector<vk::BufferCopy> copies;
+        };
+        std::vector<Source> sources;
+        std::vector<std::pair<u64, u64>> moved;
+        const u64 lo = base_address >> block_shift;
+        const u64 hi = (base_address + bytes) >> block_shift;
+        resident_ranges.ForEachInRange(lo, hi, [&](const Backing& backing) {
+            u64 start = std::max(lo, backing.start);
+            const u64 end = std::min(hi, backing.end);
+            while (start < end) {
+                const u64 address = start << block_shift;
+                const Buffer* old = address_space[address >> arena_page_bits];
+                ASSERT_MSG(old && old != result, "Missing old dense arena for resident page");
+                const u64 stop = std::min(end,
+                    (old->cpu_addr + old->size_bytes) >> block_shift);
+                ASSERT_MSG(stop > start, "Invalid dense migration extent");
+                auto it = std::ranges::find_if(sources,
+                    [old](const Source& src) { return src.buffer == old; });
+                if (it == sources.end()) {
+                    sources.push_back({old, {}});
+                    it = std::prev(sources.end());
+                }
+                it->copies.push_back({
+                    .srcOffset = address - old->cpu_addr,
+                    .dstOffset = address - result->cpu_addr,
+                    .size = (stop - start) << block_shift,
+                });
+                moved.emplace_back(start, stop);
+                start = stop;
+            }
+        });
+        // GPU work is recorded in order: copy GPU-written resident data
+        // before installing the new BDA page entries.
+        for (const auto& src : sources) {
+            runtime.CopyBuffer(src.buffer, result, src.copies);
+        }
+        resident_ranges.Remove(lo, hi,
+            [this](const Backing& backing, u64 start, u64 end) {
+                Backing part = backing;
+                part.start = start;
+                part.end = end;
+                part.offset = backing.offset + ((start - backing.start) << block_shift);
+                return part;
+            });
+        u64 moved_blocks = 0;
+        for (const auto& [start, end] : moved) moved_blocks += end - start;
+        ASSERT_MSG(resident_in_use_blocks >= moved_blocks,
+                   "Invalid dense resident block accounting");
+        resident_in_use_blocks -= moved_blocks;
+        Gow3Stats::arena_in_use_bytes = resident_in_use_blocks << block_shift;
+        resident_hit_cache.Invalidate();
+
+        for (u64 page = begin_page; page < end_page; ++page) address_space[page] = result;
+        for (const auto& [start, end] : moved) EnsureResident(result, start, end - 1);
+
+        // Old BO memory cannot be freed until the recording copy and all
+        // previous command buffers finish. Existing GPU-timeline reclamation
+        // performs the deferred VMA destruction on the draw thread.
+        const u64 release_tick = scheduler.CurrentTick() + 2;
+        for (const Buffer* old : old_arenas) {
+            if (std::ranges::find(address_space, old) != address_space.end()) continue;
+            if (std::ranges::find_if(retired_dense_arenas,
+                [old](const RetiredDenseArena& r) { return r.buffer == old; })
+                == retired_dense_arenas.end()) {
+                retired_dense_arenas.push_back({const_cast<Buffer*>(old), release_tick});
+            }
+        }
+    } else {
+        for (u64 page = begin_page; page < end_page; ++page) address_space[page] = result;
+    }
+    return result;
+}
+
 const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     TouchArenaWindows(first_block, last_block);
     const u64 first_page = first_block >> blocks_per_arena_page_shift;
     const u64 last_page = last_block >> blocks_per_arena_page_shift;
+    if (dense_arenas) return GetDenseArena(first_block, last_block);
     ASSERT_MSG(last_page - first_page <= 1,
                "Buffer request cannot span more than two VA arena pages");
 
@@ -6065,7 +6461,11 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
             const u64 num_pages = last_page - first_page + 1;
             const auto* new_arena =
                 &arenas.emplace_back(instance, base_block << block_shift,
-                                     num_pages << arena_page_bits, MemoryType::Sparse);
+                                     num_pages << arena_page_bits,
+                                     dense_arenas ? MemoryType::HostUncached : MemoryType::Sparse);
+            if (dense_arenas) {
+                Gow3Stats::arena_memory_bytes += num_pages << arena_page_bits;
+            }
             address_space[first_page] = new_arena;
             address_space[last_page] = new_arena;
         }
@@ -6081,6 +6481,81 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     const u64 base_block = first_addr >> block_shift;
     const u64 total_size = first_size + last_size;
     const u64 end_block = (first_addr + total_size) >> block_shift;
+    if (dense_arenas) {
+        // Ordinary buffers cannot alias VkDeviceMemory at arbitrary offsets. Migrate
+        // GPU-resident blocks by recording ordered GPU copies into one new dense BO,
+        // then rewrite only the corresponding BDA table entries. Other guest data
+        // remains CPU-owned and will be uploaded normally when next used.
+        ASSERT_MSG(total_size <= instance.GetMaxBufferSize(),
+                   "Dense merged GPU arena exceeds the device buffer limit");
+        auto* new_arena =
+            &arenas.emplace_back(instance, first_addr, total_size, MemoryType::HostUncached);
+        Gow3Stats::arena_memory_bytes += total_size;
+
+        std::vector<std::pair<u64, u64>> moved_ranges;
+        std::vector<vk::BufferCopy> first_copies, last_copies;
+        resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
+            const u64 start = std::max(base_block, backing.start);
+            const u64 end = std::min(end_block, backing.end);
+            if (start >= end) return;
+            const u64 address = start << block_shift;
+            const Buffer* old = address_space[address >> arena_page_bits];
+            ASSERT_MSG(old == first_arena || old == last_arena,
+                       "Dense arena migration found unrelated backing buffer");
+            const vk::BufferCopy copy{
+                .srcOffset = address - old->cpu_addr,
+                .dstOffset = address - new_arena->cpu_addr,
+                .size = (end - start) << block_shift,
+            };
+            (old == first_arena ? first_copies : last_copies).push_back(copy);
+            moved_ranges.emplace_back(start, end);
+        });
+        if (!first_copies.empty()) runtime.CopyBuffer(first_arena, new_arena, first_copies);
+        if (!last_copies.empty()) runtime.CopyBuffer(last_arena, new_arena, last_copies);
+        resident_ranges.Remove(base_block, end_block,
+                               [this](const Backing& backing, u64 start, u64 end) {
+            Backing part = backing;
+            part.start = start;
+            part.end = end;
+            part.offset = backing.offset + ((start - backing.start) << block_shift);
+            return part;
+        });
+        u64 moved_blocks = 0;
+        for (const auto& [start, end] : moved_ranges) moved_blocks += end - start;
+        ASSERT_MSG(resident_in_use_blocks >= moved_blocks, "Invalid dense resident accounting");
+        resident_in_use_blocks -= moved_blocks;
+        Gow3Stats::arena_in_use_bytes = resident_in_use_blocks << block_shift;
+        resident_hit_cache.Invalidate();
+        // A previously merged last arena may begin BEFORE last_page. Re-map
+        // the complete contiguous union, not last_size pages from last_page.
+        // The latter silently left stale arena pointers after repeated merges.
+        for (u64 page = first_addr >> arena_page_bits;
+             page < (first_addr + total_size) >> arena_page_bits; ++page) {
+            ASSERT_MSG(page < address_space.size(), "Dense arena page outside address space");
+            address_space[page] = new_arena;
+        }
+        for (const auto& [start, end] : moved_ranges) {
+            EnsureResident(new_arena, start, end - 1);
+        }
+        // The GPU copy and every already-recorded user of these buffers will
+        // be complete by a future graphics timeline tick. Keep stable arena
+        // object addresses but retire their allocations after that signal.
+        // +2 also covers the not-yet-submitted command buffer recording
+        // the migration; freeing at CurrentTick() would be use-after-free.
+        const u64 release_tick = scheduler.CurrentTick() + 2;
+        const auto retire = [&](const Buffer* previous) {
+            if (!previous) return;
+            // If another page still points to it, it remains live.
+            if (std::ranges::find(address_space, previous) != address_space.end()) return;
+            for (const auto& item : retired_dense_arenas) {
+                if (item.buffer == previous) return;
+            }
+            retired_dense_arenas.push_back({const_cast<Buffer*>(previous), release_tick});
+        };
+        retire(first_arena);
+        if (last_arena != first_arena) retire(last_arena);
+        return new_arena;
+    }
     auto* new_arena = &arenas.emplace_back(instance, first_addr, total_size, MemoryType::Sparse);
     auto* bind = BindsForArena(new_arena);
     resident_ranges.ForEachInRange(base_block, end_block, [&](const Backing& backing) {
@@ -6106,6 +6581,56 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
 }
 
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
+    if (dense_arenas) {
+        // Full VkDeviceMemory backing already exists in this ordinary VkBuffer.
+        // Track only the requested guest blocks in the shared resident map, and
+        // publish their real GPU device addresses in the PS4 BDA page table.
+        if (resident_hit_cache.Hit(first_block, last_block)) return;
+        if (resident_ranges.Contains(first_block, last_block + 1)) {
+            resident_hit_cache.Remember(first_block, last_block);
+            return;
+        }
+        IntervalList missing;
+        u64 missing_blocks = 0;
+        resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
+            missing.Add({start, end});
+            missing_blocks += end - start;
+        });
+        if (!missing_blocks) return;
+        VmaAllocationInfo allocated{};
+        vmaGetAllocationInfo(instance.GetAllocator(), arena->buffer.allocation, &allocated);
+        ASSERT_MSG(allocated.deviceMemory, "Dense arena missing VkDeviceMemory allocation");
+        auto staging = staging_pool.Request(missing_blocks * sizeof(vk::DeviceAddress),
+                                            MemoryType::HostUncached);
+        auto* addresses = reinterpret_cast<vk::DeviceAddress*>(staging.mapped);
+        boost::container::small_vector<vk::BufferCopy, 8> copies;
+        u64 cursor = staging.offset;
+        for (const auto& range : missing) {
+            const u64 byte_offset = (range.start << block_shift) - arena->cpu_addr;
+            Backing backing;
+            backing.start = range.start;
+            backing.end = range.end;
+            backing.memory = vk::DeviceMemory{allocated.deviceMemory};
+            // VMA requests dedicated allocations for BDA buffers, so its mapped
+            // pointer is already at the buffer's base, not at the heap's base.
+            backing.offset = byte_offset;
+            backing.mapped = arena->mapped_data.empty() ? nullptr : arena->mapped_data.data();
+            resident_ranges.Add(backing);
+            for (u64 block = range.start; block < range.end; ++block) {
+                *addresses++ = arena->BufferDeviceAddress() +
+                               ((block << block_shift) - arena->cpu_addr);
+            }
+            const u64 bytes = (range.end - range.start) * sizeof(vk::DeviceAddress);
+            copies.push_back({cursor, range.start * sizeof(vk::DeviceAddress), bytes});
+            cursor += bytes;
+        }
+        staging.Flush();
+        runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+        resident_in_use_blocks += missing_blocks;
+        Gow3Stats::arena_in_use_bytes = resident_in_use_blocks << block_shift;
+        resident_hit_cache.Remember(first_block, last_block);
+        return;
+    }
     // Most TLOU bindings revisit fully resident arena blocks. A full hit
     // requires no gap-list construction, allocation, or sparse bind. The
     // interval set's Contains() verifies EVERY block, including a range
@@ -6326,6 +6851,137 @@ u64 BufferCache::ReleaseArenaBlocks(u64 first_block, u64 end_block) {
 }
 
 void BufferCache::ReclaimArenaMemory() {
+    // Dense arenas cannot be unbound like sparse allocations. However the
+    // previous dense VkBuffer objects MUST be released after a migration:
+    // leaving them in 'arenas' permanently leaked each prior full VMA BO,
+    // eventually exhausting the Adreno 640's 8 GiB shared memory.
+    if (dense_arenas) {
+        for (auto it = retired_dense_arenas.begin(); it != retired_dense_arenas.end();) {
+            if (!scheduler.IsFree(it->release_tick)) {
+                ++it;
+                continue;
+            }
+            Buffer* old = it->buffer;
+            ASSERT_MSG(std::ranges::find(address_space, old) == address_space.end(),
+                       "Trying to free a dense arena still mapped by the guest");
+            const u64 size = old->SizeBytes();
+            old->buffer.Destroy();
+            old->mapped_data = {};
+            Gow3Stats::arena_memory_bytes -= size;
+            it = retired_dense_arenas.erase(it);
+        }
+
+        // Sparse arenas can unbind individual pages. Standard Vulkan buffers
+        // cannot: once a region is entirely clean, idle and no longer used by
+        // GPU work, retire its *whole* dense BO instead. The 8 GiB Adreno 640
+        // previously only reclaimed superseded BOs, so 20-40 live arenas could
+        // permanently consume several GiB despite texture-cache evictions.
+        static const u64 dense_limit = [] {
+            const char* env = std::getenv("GOW3_ARENA_LIMIT_MB");
+            const u64 mib = env && env[0] ? std::strtoull(env, nullptr, 10) : 768;
+            return std::max<u64>(mib, 128) << 20;
+        }();
+        static const u16 dense_age = [] {
+            const char* env = std::getenv("GOW3_ARENA_RECLAIM_AGE_S");
+            const int seconds = env && env[0] ? std::atoi(env) : 20;
+            return static_cast<u16>(std::clamp(seconds, 8, 60) / 2);
+        }();
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_reclaim_epoch) return;
+        next_reclaim_epoch = now + std::chrono::seconds(2);
+        reclaim_epoch = static_cast<u16>(reclaim_epoch + 1);
+        if (!reclaim_epoch) reclaim_epoch = 1;
+        epoch_start_tick[reclaim_epoch % ReclaimEpochRing] = scheduler.CurrentTick();
+        if (Gow3Stats::arena_memory_bytes.load(std::memory_order_relaxed) <= dense_limit) {
+            return;
+        }
+        u64 reclaimed = 0;
+        u32 evicted = 0;
+        for (Buffer& arena : arenas) {
+            if (Gow3Stats::arena_memory_bytes.load(std::memory_order_relaxed) <=
+                    dense_limit - dense_limit / 8 ||
+                evicted >= 4) break;
+            if (!arena.Handle()) continue;
+            const VAddr begin = arena.CpuAddr();
+            const u64 bytes = arena.SizeBytes();
+            const u64 first_page = begin >> arena_page_bits;
+            const u64 end_page = (begin + bytes) >> arena_page_bits;
+            if (end_page > num_arena_pages || first_page >= end_page ||
+                address_space[first_page] != &arena) continue;
+            bool active = true;
+            for (u64 page = first_page; page < end_page; ++page) {
+                if (address_space[page] != &arena) { active = false; break; }
+            }
+            if (!active) continue;
+            // Evict only arenas whose ENTIRE range has been unused for >=12 s,
+            // with all last-use GPU submissions completed.
+            const u64 first_window = begin >> ReclaimWindowBits;
+            const u64 end_window = (begin + bytes - 1) >> ReclaimWindowBits;
+            bool idle = true;
+            for (u64 window = first_window; window <= end_window; ++window) {
+                const u16 epoch = window_epoch[window].load(std::memory_order_relaxed);
+                const u16 age = static_cast<u16>(reclaim_epoch - epoch);
+                if (epoch && (age < dense_age ||
+                    (age < ReclaimEpochRing - 2 &&
+                    !scheduler.IsFree(epoch_start_tick[(static_cast<u16>(epoch + 1)) %
+                                                       ReclaimEpochRing])))) {
+                    idle = false;
+                    break;
+                }
+            }
+            if (!idle) continue;
+            bool dirty;
+            {
+                std::shared_lock lock{gpu_ranges_mutex};
+                dirty = gpu_modified_ranges.Intersects(begin, bytes);
+            }
+            if (dirty || memory_tracker->IsRegionGpuModified(begin, bytes) ||
+                PendingReadbackTick(begin, bytes, false)) continue;
+            if (const auto it = lazy_pages.lower_bound(begin);
+                it != lazy_pages.end() && it->first < begin + bytes) continue;
+            const u64 first_block = begin >> block_shift;
+            const u64 end_block = (begin + bytes) >> block_shift;
+            u64 removed = 0;
+            resident_ranges.ForEachInRange(first_block, end_block, [&](const Backing& b) {
+                removed += std::min<u64>(b.end, end_block) -
+                           std::max<u64>(b.start, first_block);
+            });
+            resident_ranges.Remove(first_block, end_block,
+                [this](const Backing& b, u64 start, u64 end) {
+                    Backing piece = b;
+                    piece.start = start;
+                    piece.end = end;
+                    piece.offset = b.offset + ((start - b.start) << block_shift);
+                    return piece;
+                });
+            ASSERT_MSG(resident_in_use_blocks >= removed,
+                       "Dense idle arena resident accounting underflow");
+            resident_in_use_blocks -= removed;
+            Gow3Stats::arena_in_use_bytes = resident_in_use_blocks << block_shift;
+            Gow3Stats::arena_released_bytes += removed << block_shift;
+            resident_hit_cache.Invalidate();
+            // Promoted static buffers otherwise skip re-uploading clean ranges
+            // after the old arena was removed. They must upload on next use.
+            for (auto& range : static_ranges) range.uploaded = false;
+            memory_tracker->MarkRegionAsCpuModified(begin, bytes);
+            runtime.FillBuffer(bda_pagetable_buffer.get(),
+                               first_block * sizeof(vk::DeviceAddress),
+                               (end_block - first_block) * sizeof(vk::DeviceAddress), 0);
+            for (u64 page = first_page; page < end_page; ++page) {
+                address_space[page] = nullptr;
+            }
+            retired_dense_arenas.push_back({&arena, scheduler.CurrentTick() + 2});
+            reclaimed += bytes;
+            ++evicted;
+        }
+        if (evicted) {
+            std::printf("GPU: dense arena idle eviction: %u BOs / %llu MiB "
+                        "(fully clean, timeline-safe; active BDA preserved)\n",
+                        evicted, static_cast<unsigned long long>(reclaimed >> 20));
+            std::fflush(stdout);
+        }
+        return;
+    }
     // gow3 20 Oct 2026 (GitHub #95): the arenas only grew. Every range the GPU ever used stayed
     // bound to video memory: a laptop, 16 min, one level change: 320 ->
     // 1,920 MiB, never less, while images were collected (1,401 -> 502 MiB). Through a long
@@ -6643,6 +7299,10 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
 }
 
 void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
+    if (dense_arenas) {
+        ASSERT_MSG(pending_binds.empty(), "Dense arena unexpectedly queued sparse binds");
+        return;
+    }
     if (pending_binds.empty()) {
         return;
     }

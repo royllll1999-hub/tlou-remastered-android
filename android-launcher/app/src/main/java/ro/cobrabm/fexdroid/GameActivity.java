@@ -41,7 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Launches TLOU using the native ARM64 AOT engine; no JIT fallback. */
+/** Loads the real TLOU ARM64 runtime with mandatory AOT guest code. */
 public final class GameActivity extends Activity {
     private final Handler handler=new Handler(Looper.getMainLooper());
     private final AtomicBoolean closing=new AtomicBoolean();
@@ -62,6 +62,7 @@ public final class GameActivity extends Activity {
     private volatile Process game;
     private File logFile;
     private TextView status;
+    private boolean hudDragging;
     private FrameLayout gameLayout;
     private PortMenu playerMenu;
     private boolean editingControls;
@@ -117,8 +118,9 @@ public final class GameActivity extends Activity {
         if(!logDir.isDirectory()&&!logDir.mkdirs())throw new java.io.IOException("Falha ao criar pasta dos logs");
         logFile=RunLog.runtime(this);
         if(logFile.exists()){ File previous=new File(logDir,"runtime-previous.log"); previous.delete(); logFile.renameTo(previous); }
+        RunLog.rotateShaderCaptures(this);
         try(FileOutputStream out=new FileOutputStream(logFile)){out.write("TLOU runtime: aguardando inicialização do processo\n".getBytes(StandardCharsets.UTF_8));}
-        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        applyScreenOrientation();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         requestHighRefresh();
         prepared=getIntent().getStringExtra("prepared_path");
@@ -162,6 +164,7 @@ public final class GameActivity extends Activity {
         status.setOnTouchListener((v,e)->{
             FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)status.getLayoutParams();
             if(e.getActionMasked()==MotionEvent.ACTION_DOWN){
+                hudDragging=true;
                 // Convert anchor-based placement to absolute TOP|LEFT before dragging.
                 lp.gravity=Gravity.TOP|Gravity.LEFT;
                 lp.leftMargin=status.getLeft();lp.topMargin=status.getTop();
@@ -170,16 +173,19 @@ public final class GameActivity extends Activity {
                 return true;
             }
             if(e.getActionMasked()==MotionEvent.ACTION_MOVE){
-                lp.leftMargin=Math.max(dp(4),Math.min(layout.getWidth()-status.getWidth()-dp(4),(int)(e.getRawX()-drag[0])));
-                lp.topMargin=Math.max(dp(4),Math.min(layout.getHeight()-status.getHeight()-dp(4),(int)(e.getRawY()-drag[1])));
+                android.graphics.Insets safe=hudSafeInsets();
+                lp.leftMargin=Math.max(safe.left,Math.min(layout.getWidth()-safe.right-status.getWidth(),(int)(e.getRawX()-drag[0])));
+                lp.topMargin=Math.max(safe.top,Math.min(layout.getHeight()-safe.bottom-status.getHeight(),(int)(e.getRawY()-drag[1])));
                 status.setLayoutParams(lp);return true;
             }
             if(e.getActionMasked()==MotionEvent.ACTION_UP){
+                android.graphics.Insets safe=hudSafeInsets();
                 PortSettings.prefs(this).edit().putString("hud_corner","-1")
-                    .putFloat("hud_x",lp.leftMargin/(float)Math.max(1,layout.getWidth()-status.getWidth()))
-                    .putFloat("hud_y",lp.topMargin/(float)Math.max(1,layout.getHeight()-status.getHeight())).apply();
-                v.performClick();return true;
+                    .putFloat("hud_x",(lp.leftMargin-safe.left)/(float)Math.max(1,layout.getWidth()-safe.left-safe.right-status.getWidth()))
+                    .putFloat("hud_y",(lp.topMargin-safe.top)/(float)Math.max(1,layout.getHeight()-safe.top-safe.bottom-status.getHeight())).apply();
+                hudDragging=false;placeHud();v.performClick();return true;
             }
+            if(e.getActionMasked()==MotionEvent.ACTION_CANCEL){hudDragging=false;placeHud();}
             return true;
         });
         setContentView(layout);
@@ -198,7 +204,7 @@ public final class GameActivity extends Activity {
             error("Não foi possível iniciar AHardwareBuffer: "+err);
             return;
         }
-        Thread starter=new Thread(this::launch,"tlou-aot-launcher");
+        Thread starter=new Thread(this::launch,"tlou-aot-native-launcher");
         starter.start();
         handler.postDelayed(this::refreshFps,500);
     }
@@ -308,10 +314,15 @@ public final class GameActivity extends Activity {
             args.add(app0.getAbsolutePath());
             args.add("--user");
             args.add(user.getAbsolutePath());
-            // 0.2.0: strict native ARM64 AOT; never boot an x86-64 fallback.
+            // 0.2.1: strict native ARM64 AOT; never boot an x86-64 fallback.
             RuntimeAot.Ready nativeAot;
+            // Defensive guard for old shortcuts/direct intents, not only the launcher.
+            // A 1.00 base with an active 1.11 update is supported as effective 1.11.
+            TsoProfile.requireSupported111(base);
             try {
                 nativeAot=RuntimeAot.prepare(this,base);
+                if(!nativeAot.pendingCodePatches.isEmpty())throw new java.io.IOException(
+                    "Variantes ARM64 pendentes: "+nativeAot.pendingCodePatches);
                 args.set(1,nativeAot.bootImage.getAbsolutePath());
                 RunLog.write(this,"CPU backend: native ARM64 AOT; library="+nativeAot.library);
             } catch(Exception problem) {
@@ -353,12 +364,20 @@ public final class GameActivity extends Activity {
                 // Native AOT units use the host ARM64 C++ call stack. The
                 // original 320 KiB pthreads are too small for nested calls;
                 // preload our already-verified AOT CPU to enlarge ONLY the
-                // 320 KiB worker stacks, leaving other system threads untouched.
+                // 320 KiB worker stacks, leaving other system stacks untouched.
                 String originalPreload=env.get("LD_PRELOAD");
                 String aotPreload=new File(nativeAot.engineDirectory,"libgow3cpu.so").getAbsolutePath();
                 env.put("LD_PRELOAD",aotPreload+(originalPreload==null||originalPreload.isEmpty()?"":" "+originalPreload));
                 RunLog.write(this,"AOT pthread stack policy preload: "+aotPreload+" (320 KiB → 2 MiB)");
-                env.put("BB_AOT_MISS_LOG",new File(state,"aot-misses.log").getAbsolutePath());
+                // Keep the runtime and the on-device compiler on the SAME
+                // per-game-version miss log. Previously the game wrote
+                // tlou/aot-misses.log while 1.00/1.11 compilation read
+                // aot-misses-100.log / aot-misses-111.log respectively,
+                // silently discarding genuine CALL/JUMP entry diagnostics.
+                File misses=TsoProfile.missesForPrepared(this,base);
+                env.put("BB_AOT_MISS_LOG",misses.getAbsolutePath());
+                RunLog.write(this,"AOT missing guest entries ("+
+                    TsoProfile.gameCode(GameInstallState.marker(base))+"): "+misses);
                 // The AOT backend counts EACH dispatched unit and samples
                 // CNTVCT around EACH host callback when these are present.
                 // The workers make millions of both calls per second. Do not
@@ -369,7 +388,7 @@ public final class GameActivity extends Activity {
                 RunLog.write(this,"AOT native: strict unit execution; misses and fault-entry logging always on; "
                         +"full per-call stats/trace="+(detailedAotStats?"ON (diagnostic, slower)":"OFF (performance)"));
                 RunLog.write(this,"TLOU AOT performance markers: expensive thread scans="+(detailedAotStats?"ON":"OFF")+"; raw AOT stats="+detailedAotStats);
-                RunLog.write(this,"CPU ARM64 AOT obrigatório na versão 0.2.0");
+                RunLog.write(this,"CPU ARM64 AOT obrigatório na versão 0.2.1");
             }
             env.put("LD_LIBRARY_PATH",cpuLibraryPath);
             env.put("GOW3_ANDROID_PORT","1");
@@ -414,15 +433,18 @@ public final class GameActivity extends Activity {
             } catch(RuntimeException e) {
                 RunLog.write(this,"RAM class unavailable: keeping the normal GPU budgets");
             }
+            // Resolve the GPU independently of RAM, so Adreno 6xx correctness
+            // fixes also apply to 12/16 GiB A6xx devices. No A6xx overrides
+            // are allowed for A7xx/A8xx with >=12 GiB.
             String memoryRenderer="";
-            if(TlouDevicePolicy.isEightGiBClass(totalRam)) {
-                try {memoryRenderer=BuiltinDrivers.renderer();}
-                catch(Throwable detectionFailure) {
-                    RunLog.write(this,"GPU memory-profile renderer detection failed: "+detectionFailure);
-                }
+            try {memoryRenderer=BuiltinDrivers.renderer();}
+            catch(Throwable detectionFailure) {
+                RunLog.write(this,"GPU renderer detection failed: "+detectionFailure);
             }
             String memoryProfile=TlouDevicePolicy.configureMemory(env,totalRam,memoryRenderer);
+            String compatibilityProfile=TlouDevicePolicy.configureA6xxCompatibility(env,memoryRenderer);
             RunLog.write(this,"GPU memory policy="+memoryProfile+
+                " • A6xx crash compatibility="+compatibilityProfile+
                 " • physical="+(totalRam/(1024L*1024L))+" MiB"+
                 " • stream="+env.getOrDefault("GOW3_STREAM_MB","512")+" MiB"+
                 " • staging-retain="+env.getOrDefault("GOW3_STAGING_KEEP_MB","512")+" MiB");
@@ -459,6 +481,8 @@ public final class GameActivity extends Activity {
                     RunLog.write(this,"TLOU movie NV12 aligned-plane compatibility: "+gameVersion);
                 }
             }
+            // Light, per-driver comparison. No per-draw GPU profiler and no forced waits.
+            env.put("TLOU_DRIVER_WAIT_PROFILE","1");
             RunLog.write(this,PortSettings.experimentReport(this,env));
             String driver=getSharedPreferences("tlou",MODE_PRIVATE).getString("driver_path", "");
             if(!driver.isEmpty()) {
@@ -466,20 +490,43 @@ public final class GameActivity extends Activity {
                 if(!custom.isFile()) throw new IllegalStateException("Driver selecionado ausente; selecione outro driver no menu");
                 DriverArchive.validateLibrary(custom);
                 env.put("GOW3_VULKAN_DRIVER",custom.getAbsolutePath());
-                env.put("LD_LIBRARY_PATH",custom.getParent()+":"+cpuLibraryPath);
+                env.put("TLOU_ADRENOTOOLS_HOOK_DIR",getApplicationInfo().nativeLibraryDir);
+                // Raw .so imports retain the original basename in driver_name.
+                String importedName=PortSettings.prefs(this).getString("driver_name","").toLowerCase(java.util.Locale.ROOT);
+                if(custom.getName().startsWith("vulkan.adr") || custom.getName().startsWith("vulkan.qcom") ||
+                    (custom.getName().startsWith("driver-") &&
+                    (importedName.startsWith("vulkan.adr") || importedName.startsWith("vulkan.qcom"))))
+                    env.put("TLOU_EXTERNAL_QUALCOMM_DRIVER","1");
+                String searchPath=DriverArchive.librarySearchPath(new File(getFilesDir(),"drivers"),custom);
+                env.put("LD_LIBRARY_PATH",searchPath+":"+cpuLibraryPath);
+                RunLog.write(this,"Vulkan external dependency path: "+searchPath);
             }
             String ubwcMode=PortSettings.prefs(this)
                 .getString("turnip_ubwc_hint_mode","auto");
-            String eglRenderer="";
-            try { eglRenderer=BuiltinDrivers.renderer(); }
-            catch(Throwable error) { RunLog.write(this,"GPU renderer detection failed: "+error); }
+            // Keep the same detected GPU identity for the memory policy and
+            // UBWC compatibility; do not silently disagree between probes.
+            String eglRenderer=memoryRenderer;
             String displayBefore=env.get("GOW3_SCREEN_W")+"x"+env.get("GOW3_SCREEN_H");
+            String cortexStatus=TlouDevicePolicy.configureCortexPerformance(env,eglRenderer);
+            RunLog.write(this,"Cortex render performance="+cortexStatus);
             String compactStatus=TlouDevicePolicy.configureOutput(env,
                 PortSettings.prefs(this).getString("output_mode","native"));
             RunLog.write(this,"Android Vulkan presentation="+compactStatus+
                 " • output="+displayBefore+" -> "+
                 env.get("GOW3_SCREEN_W")+"x"+env.get("GOW3_SCREEN_H")+
                 " • SurfaceControl scales to physical screen");
+            // A750 + imported Gen8 V39 repeatedly lost the device DURING concurrent
+            // warm-up, even with only 16 admitted jobs. Compile on demand on this pair.
+            String selectedDriverName=PortSettings.prefs(this).getString("driver_name","").toLowerCase(java.util.Locale.ROOT);
+            if(eglRenderer!=null && (eglRenderer.contains("750")||eglRenderer.contains("840")) &&
+                selectedDriverName.contains("turnip") && selectedDriverName.contains("v39")) {
+                env.put("TLOU_NO_BACKGROUND_WARMUP","1");
+                RunLog.write(this,"A750/A840 V39: on-demand pipelines (avoid simultaneous driver warm-up and submit)");
+                if(eglRenderer.contains("840")) {
+                    env.put("TLOU_NO_SAMPLER_PUSH","1");
+                    RunLog.write(this,"A840 V39: pooled descriptor sets for sampler pipelines (driver fault 0x437104)");
+                }
+            }
             String ubwcStatus=TlouDevicePolicy.configureUbwcHint(
                 env,ubwcMode,eglRenderer,env.get("GOW3_VULKAN_DRIVER"),
                 PortSettings.prefs(this).getString("driver_name",""));
@@ -500,7 +547,7 @@ public final class GameActivity extends Activity {
             RunLog.write(this,"Processo "+backend+" criado");
             // Full /proc/PID/task scans are diagnostic, not part of the FPS HUD.
             // Avoid a second competing sampler during normal gameplay. The
-            // explicit detailed-diagnostics setting restores the old data.
+            // do not enable the removed expensive AOT diagnostics.
             final boolean scanThreads=false;
             final TlouCpuThreads threadCpu=scanThreads
                     ?new TlouCpuThreads(runtimePidFile,RuntimeProcess.readPid(runtimePidFile),backend,
@@ -554,9 +601,23 @@ public final class GameActivity extends Activity {
         if(touch!=null && !closing.get())applyLiveSettings();
     }
 
+    private void applyScreenOrientation() {
+        String orientation=PortSettings.prefs(this).getString("game_orientation_v3","landscape");
+        int requested="reverse".equals(orientation)?ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE:
+            "sensor".equals(orientation)?ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+        if(getRequestedOrientation()!=requested) setRequestedOrientation(requested);
+        RunLog.write(this,"Orientação da tela: "+orientation+" (Activity, imagem e controles)");
+    }
+
     private void applyLiveSettings() {
         if(closing.get() || status==null || touch==null)return;
         SharedPreferences p=PortSettings.prefs(this);
+        int requested="reverse".equals(p.getString("game_orientation_v3","landscape"))?
+            ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE:
+            "sensor".equals(p.getString("game_orientation_v3","landscape"))?
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE:ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+        if(getRequestedOrientation()!=requested)applyScreenOrientation();
         status.setVisibility(p.getBoolean("hud_visible",true)?View.VISIBLE:View.GONE);
         HudPresentation.style(status,p);
         String controlMode=p.getString("touch_mode","auto");
@@ -564,7 +625,7 @@ public final class GameActivity extends Activity {
                 ("auto".equals(controlMode) && !hasHardwareController());
         if(!show)touch.release();
         touch.setVisibility(show?View.VISIBLE:View.GONE);
-        touch.setAlpha(p.getInt("touch_opacity",55)/100f);
+        touch.setAlpha("classic".equals(p.getString("control_style","action"))?p.getInt("touch_opacity",55)/100f:Math.max(.75f,p.getInt("touch_opacity",55)/100f));
         touch.invalidate();
         if(started)Gow3Present.fullscreen(p.getBoolean("fullscreen",false));
         if(started) {
@@ -579,21 +640,24 @@ public final class GameActivity extends Activity {
         }
         placeHud();
     }
+    private android.graphics.Insets hudSafeInsets() {
+        WindowInsets insets=gameLayout==null?null:gameLayout.getRootWindowInsets();
+        return insets==null?android.graphics.Insets.NONE:
+            insets.getInsets(WindowInsets.Type.displayCutout());
+    }
     private void placeHud() {
         status.post(()->{
-            if(gameLayout==null || closing.get() || gameLayout.getWidth()<1 ||
+            if(gameLayout==null || closing.get() || hudDragging || gameLayout.getWidth()<1 ||
                 gameLayout.getHeight()<1)return;
             SharedPreferences p=PortSettings.prefs(this);
-            android.graphics.Insets safe=android.graphics.Insets.NONE;
-            WindowInsets insets=gameLayout.getRootWindowInsets();
-            if(insets!=null)safe=insets.getInsets(WindowInsets.Type.displayCutout()|WindowInsets.Type.systemBars());
+            android.graphics.Insets safe=hudSafeInsets();
             int margin=dp(8);
             int availableWidth=Math.max(1,gameLayout.getWidth()-safe.left-safe.right);
             int availableHeight=Math.max(1,gameLayout.getHeight()-safe.top-safe.bottom);
             int allowedWidth=Math.max(1,availableWidth-2*margin);
             if(status.getMaxWidth()!=allowedWidth)status.setMaxWidth(allowedWidth);
             int[] anchor=HudPlacement.position(availableWidth,availableHeight,status.getWidth(),status.getHeight(),
-                margin,p.getString("hud_corner","0"),p.getFloat("hud_x",0),p.getFloat("hud_y",0));
+                margin,0,p.getString("hud_corner","0"),p.getFloat("hud_x",0),p.getFloat("hud_y",0));
             int x=safe.left+anchor[0],y=safe.top+anchor[1];
             FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)status.getLayoutParams();
             if(lp.gravity== (Gravity.TOP|Gravity.LEFT) && lp.leftMargin==x &&

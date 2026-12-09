@@ -24,7 +24,7 @@ public class TouchControllerSizeTest {
     @Before public void setUp() throws Exception {
         context=RuntimeEnvironment.getApplication();
         settings=PortSettings.prefs(context);
-        settings.edit().clear().commit();
+        settings.edit().clear().putString("control_style","classic").commit();
         context.getSharedPreferences("gow3",Context.MODE_PRIVATE).edit().clear().commit();
         overlay=new TouchControllerOverlay(context,null,false);
         hit=TouchControllerOverlay.class.getDeclaredMethod("hit",float.class,float.class);
@@ -56,6 +56,28 @@ public class TouchControllerSizeTest {
         settings.edit().putInt("control_size",100).commit();
         assertNull(hitAt(800f,355f)); // same center, smaller radius
         assertEquals("cross",hitAt(800f,300f));
+    }
+
+    @Test public void actionLayoutUsesSeparatePositionsAndWidescreenHitTargets() throws Exception {
+        settings.edit().putString("control_style","action").putInt("control_size",100).commit();
+        overlay=new TouchControllerOverlay(context,null,false);
+        overlay.layout(0,0,1600,720);
+        assertEquals("triangle",hitAt(1166f,273f));
+        assertEquals("leftstick",hitAt(146f,532f));
+        assertEquals("rightstick",hitAt(830f,532f));
+        assertEquals("l3",hitAt(284f,551f));
+        assertEquals("r3",hitAt(960f,551f));
+        assertEquals("shake",hitAt(640f,628f));
+        assertEquals("selector_2",hitAt(200f,414f));
+        assertEquals("left",TouchControllerOverlay.selectorDirection("selector_left"));
+        assertEquals("right",TouchControllerOverlay.selectorDirection("selector_0"));
+        assertEquals("down",TouchControllerOverlay.selectorDirection("selector_1"));
+        assertEquals("down",TouchControllerOverlay.selectorDirection("selector_2"));
+        assertEquals("up",TouchControllerOverlay.selectorDirection("selector_3"));
+        assertEquals("right",TouchControllerOverlay.selectorDirection("selector_right"));
+        settings.edit().putString("control_style","classic").commit();
+        overlay=new TouchControllerOverlay(context,null,false);
+        assertEquals("cross",hitAt(1120f,545f));
     }
 
     @Test public void scalePreferenceIsClampedWithoutErasingIt() throws Exception {

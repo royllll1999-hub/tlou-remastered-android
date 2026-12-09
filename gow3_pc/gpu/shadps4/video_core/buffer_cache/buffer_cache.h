@@ -114,7 +114,12 @@ class BufferCache {
     // gow3: arena pages are 4 GiB unless the driver's buffer size limit is lower (AMD's
     // Windows driver: 2 GiB); an arena spans up to two pages, so they shrink to half the limit.
     static constexpr u64 MAX_ARENA_PAGE_BITS = 32;
-    static constexpr u64 MIN_ARENA_PAGE_BITS = 30;
+    // Allow 512 MiB sparse pages on memory-constrained Adreno/KGSL devices.
+    // MAX_ARENA_PAGES also sizes the address_space lookup for the smaller granularity.
+    // 128 MiB dense pages when Vulkan sparse buffers are unsupported (e.g. KGSL A640).
+    // Dense Vulkan without sparse queues can use 16 MiB pages on 8 GiB A6xx.
+    // GetDenseArena merges all pages spanned by an access before exporting BDA.
+    static constexpr u64 MIN_ARENA_PAGE_BITS = 24;
     static constexpr u64 MAX_ARENA_PAGES = u64{1} << (ADDRESS_SPACE_BITS - MIN_ARENA_PAGE_BITS);
     static constexpr u64 MIN_BLOCK_SIZE = 16_KB;
 
@@ -282,7 +287,7 @@ public:
     /// them (the guest refills the buffer; see Rasterizer::ReadBackEopResults).
     /// gow3: `never_protect`: the pages stay accessible whatever the readback mode (results
     /// the guest reads only after a fence written when they land).
-    void DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ranges, bool protect = false,
+    bool DownloadRangesAsync(std::span<const std::pair<VAddr, u64>> ranges, bool protect = false,
                              bool yield_to_cpu = false, bool never_protect = false);
 
     /// gow3 diagnostics (GOW3_CLOTH_PEEK=1): copies the GPU's data of [address, size) into a
@@ -321,6 +326,9 @@ public:
         if (!pending_readbacks.empty()) {
             CompleteReadbacks(false);
         }
+#ifdef __ANDROID__
+        PrefetchCompletedSrt();
+#endif
     }
 
 
@@ -368,6 +376,7 @@ private:
         return &pending_binds.emplace_back(arena);
     }
 
+    const Buffer* GetDenseArena(u64 first_block, u64 last_block);
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
@@ -375,7 +384,16 @@ private:
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
     struct DownloadPiece { const Buffer* arena; VAddr address; u64 size, offset; };
     u64 CopyMappedReadbackPieces(std::span<const DownloadPiece> pieces, u64 bytes, u64 max_bytes,
-                                 size_t primary_pieces = SIZE_MAX, u64* hot_published = nullptr);
+                                 size_t primary_pieces = SIZE_MAX, u64* hot_published = nullptr,
+                                 bool completed_only = false);
+    // Only real repeated SRT reads enter this bounded history. The cache
+    // owner consumes it after GPU completion, never by issuing a new wait.
+    struct SrtPrefetchEntry { VAddr address{}; u64 bytes{}; u32 hits{}; };
+    std::array<SrtPrefetchEntry, 32> srt_prefetch_history{};
+    size_t srt_prefetch_next{}, srt_prefetch_scan{};
+    u64 srt_prefetch_tick{};
+    void RememberSrtRead(VAddr address, u64 size);
+    void PrefetchCompletedSrt();
 
     /// gow3: a CPU write fault next to, not on, GPU-written bytes: unprotects the page without
     /// a download (see LazyPage). False when the download is needed.
@@ -403,7 +421,7 @@ private:
 
     /// gow3: writes finished asynchronous readbacks to guest memory, oldest first. With
     /// `wait_until` set, waits for the GPU up to that readback tick (~0: all of them).
-    void CompleteReadbacks(bool wait, u64 wait_until = ~0ULL);
+    void CompleteReadbacks(bool wait, u64 wait_until = ~0ULL, bool force_poll = false);
 
     /// gow3: the latest tick of the pending readbacks with bytes in [address, address + size),
     /// or 0. With `newest_only`, only readbacks holding the newest GPU data of those bytes
@@ -531,6 +549,10 @@ private:
     u64 RangeTick() const;
     /// gow3: scheduler tick of the newest large GPU write (over 64 KiB) into each 1 MiB window,
     /// and of the newest smaller one into each 4 KiB page: when the GPU data of a page is final.
+    // Qualcomm's fine-grained GPU write history avoids waiting for an
+    // unrelated write elsewhere in a 1 MiB window. All consumers use the
+    // same granularity. Keep desktop and Turnip tracking unchanged.
+    u32 gpu_write_window_shift = 20;
     std::unordered_map<u64, u64> gpu_write_window_tick;
     std::unordered_map<u64, u64> gpu_write_page_tick;
     /// gow3: the page's GPU bytes are final and in mapped memory: copied to guest memory, page
@@ -583,7 +605,12 @@ private:
     u64 arena_page_bits{MAX_ARENA_PAGE_BITS};
     u64 arena_page_size{u64{1} << MAX_ARENA_PAGE_BITS};
     u64 num_arena_pages{u64{1} << (ADDRESS_SPACE_BITS - MAX_ARENA_PAGE_BITS)};
+    bool dense_arenas{false}; // No VK_QUEUE_SPARSE_BINDING_BIT: regular VMA-backed VkBuffers.
     std::deque<Buffer> arenas;
+    // An arena replaced by dense migration remains address-stable in the deque,
+    // but its VMA allocation is freed once the GPU completes the copy submit.
+    struct RetiredDenseArena { Buffer* buffer; u64 release_tick; };
+    std::vector<RetiredDenseArena> retired_dense_arenas;
     std::vector<ArenaBinds> pending_binds;
     Vulkan::Semaphore memory_semaphore;
 
@@ -942,6 +969,11 @@ public:
     [[nodiscard]] bool IsLabelDeferred(VAddr label) const {
         std::scoped_lock lock{deferred_mutex};
         return deferred_labels.contains(label);
+    }
+    // Draw/cache owner only: index rejects unrelated windows, exact pieces
+    // decide whether a label or a host read really overlaps a snapshot.
+    [[nodiscard]] bool HasPendingReadbackForRange(VAddr address, u64 size) const {
+        return PendingReadbackTick(address, size, false) != 0;
     }
     [[nodiscard]] bool HasDeferredSignals() const {
         return deferred_signals.load(std::memory_order_acquire) != 0;

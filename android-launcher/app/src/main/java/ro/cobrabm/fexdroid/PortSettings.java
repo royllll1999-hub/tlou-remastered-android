@@ -10,7 +10,8 @@ import java.util.Map;
 
 /** Log 32 launch profile. Experimental A/B switches are NOT user preferences. */
 final class PortSettings {
-    static final String[] EFFECTS={"ssao","motion_blur","depth_of_field","bloom","sunlight_shadows","subsurface","omni_light_shadows","spot_light_shadows"};
+    static final String[] EFFECTS={"ssao","motion_blur","depth_of_field","bloom","sunlight_shadows","subsurface","omni_light_shadows","spot_light_shadows","distant_geometry_lod","ssr"};
+    static final String[] CHEATS={"cheat_ammo","cheat_flashlight"};
     static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences("tlou",Context.MODE_PRIVATE);
     }
@@ -46,6 +47,8 @@ final class PortSettings {
         edit.remove("aot_tso_profile");
         // The proxy/compatibility renderer was retired. Ignore old saved choices.
         edit.remove("render_path");
+        edit.remove("sun_shadow_quality");
+        edit.remove("render_audit");
         edit.apply();
     }
 
@@ -69,6 +72,7 @@ final class PortSettings {
         // with the AOT CPU it stays off (upstream's v0.2.0 runs without it).
         options.put("job_wake",false);
         for(String key:EFFECTS) options.put(key,p.getBoolean(key,false));
+        for(String key:CHEATS) options.put(key,p.getBoolean(key,false));
         File file=new File(context.getFilesDir(),"patch-options.json");
         Files.write(file.toPath(),options.toString().getBytes(StandardCharsets.UTF_8));
         return file;
@@ -140,9 +144,11 @@ final class PortSettings {
         // implements GOW3_TLOU_HOST_COPY_BATCH=1 for isolated A/B experiments.
         env.put("GOW3_TLOU_HOST_COPY_BATCH","0");
         env.put("TLOU_SRT_HOT_READBACKS","1");
+        env.put("TLOU_SRT_COMPLETED_PREFETCH","0");
         env.put("TLOU_SRT_DEP_BATCH","0");
         env.put("GOW3_FETCH_NO_BLOCK","1");
         env.put("GOW3_LAND_ON_GUEST","1");
+        env.put("GOW3_READBACK_WAKE","1");
         env.put("GOW3_STATIC_MIN_BYTES","512");
         env.put("TLOU_STACK_MAPPED_READBACK","1");
         env.put("TLOU_INLINE_SINGLE_COPY","1");
@@ -201,7 +207,7 @@ final class PortSettings {
         // policy; do not keep the speculative normal-priority scanner or
         // per-5-second hit instrumentation running in gameplay.
         env.put("GOW3_PREP_WORKERS","0");
-        // Release 0.2.0: do not constrain render threads to a user-chosen
+        // Release 0.2.1: do not constrain render threads to a user-chosen
         // fast-core subset. Oryon is detected from the SoC identifier; the
         // native AOT split policy still verifies the allowed CPU topology.
         env.put("TLOU_FAST_RENDER_CORES","0");

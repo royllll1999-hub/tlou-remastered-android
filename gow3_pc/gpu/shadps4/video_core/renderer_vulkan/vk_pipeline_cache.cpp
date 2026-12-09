@@ -362,6 +362,8 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     : instance{instance_}, scheduler{scheduler_}, liverpool{liverpool_},
       desc_heap{instance, scheduler.GetWorkSemaphore(), DescriptorHeapSizes} {
     sel.regs = &liverpool->regs;
+    if(instance.GetDriverID()==vk::DriverId::eQualcommProprietary)
+        EnableShaderSourceRetention(instance.GetDevice());
     const auto& vk12_props = instance.GetVk12Properties();
     profile = Shader::Profile{
         .max_viewport_width = instance.GetMaxViewportWidth(),
@@ -686,8 +688,12 @@ void PipelineCache::PublishGraphics(bool wait) {
         if (!build->stages_published) {
             build->pipeline->PublishStages(build->live_infos);
         }
-        RegisterPipelineData(key, std::hash<GraphicsPipelineKey>{}(key), build->data);
-        graphics_pipelines.emplace(key, std::move(build->pipeline));
+        if (!build->pipeline->Failed())
+            RegisterPipelineData(key, std::hash<GraphicsPipelineKey>{}(key), build->data);
+        // A warm-up publication can already own this key. try_emplace does not
+        // consume a duplicate's unique_ptr: a queued draw can still own build
+        // via pending_keepalive until the recording thread drains.
+        graphics_pipelines.try_emplace(key, std::move(build->pipeline));
         ++num_new_pipelines;
         it = pending_graphics.erase(it);
     }
@@ -711,7 +717,12 @@ void PipelineCache::FinishCompilations() {
 }
 
 bool PipelineCache::AsyncCompilation() const {
+    // Qualcomm first gameplay: 5603 draws were skipped in one sample while
+    // compiling asynchronously. One-shot effects cannot be replayed later.
+    // Keep background warm-up and the lossless deferred-draw path available;
+    // disallow only the path that explicitly drops a pending draw.
     return compiler && !sync_compile &&
+           instance.GetDriverID()!=vk::DriverId::eQualcommProprietary &&
            Gow3Settings::Get().async_shaders.load(std::memory_order_relaxed);
 }
 
@@ -938,7 +949,7 @@ void PipelineCache::RunPrecompile(PrecompiledCompute& job) {
     job.key.value = TlouComputeSplit::PermutationKey(job.hash, HashCombine(job.hash, 0));
     job.pipeline = std::make_unique<ComputePipeline>(
         instance, scheduler, desc_heap, profile, *worker_pipeline_caches[AsyncCompiler::WorkerIndex()],
-        job.key, job.program->info, module, job.sdata, false);
+        job.key, job.program->info, module, job.sdata, false, job.spirv);
     finish(true);
 }
 
@@ -1368,8 +1379,15 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     // draw the recording thread runs: built in the background, the draw carries the build. In
     // a new area the GPU thread compiled ~1,400 pipelines one after another (~77 ms each on a
     // laptop, up to 191 in one 8.7 s frame); now they build on the compiler threads at once.
-    if (pending_allowed && ParallelPipelines() && compiler && !sel.regs->stage_enable.hs_en &&
-        !EmulatorSettings.IsShaderCollect() && !graphics_pipelines.contains(sel.graphics_key)) {
+    // Qualcomm's previous exclusion was needed while background warm-up
+    // could publish the same key. Once warm-up is fully drained, use the
+    // existing lossless queued-draw path, retaining pending_keepalive.
+    // Small one-shot render targets remain synchronous on Qualcomm.
+    if (pending_allowed && ParallelPipelines() && compiler &&
+        !sel.regs->stage_enable.hs_en && !EmulatorSettings.IsShaderCollect() &&
+        !graphics_pipelines.contains(sel.graphics_key) &&
+        (instance.GetDriverID()!=vk::DriverId::eQualcommProprietary ||
+         (!sync_compile && !BackgroundWarmupActive()))) {
         const auto pend = [&](std::shared_ptr<AsyncGraphicsCompilation> build) {
             pending_keepalive.push_back(build);
             last_pending = std::move(build);
@@ -1453,7 +1471,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
             instance, scheduler, desc_heap, profile, sel.graphics_key, *pipeline_cache, sel.infos,
             sel.runtime_infos, sel.fetch_shader, sel.modules, sdata, false);
 
-        RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
+        if (!it->second->Failed()) RegisterPipelineData(sel.graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
 
         if (EmulatorSettings.IsShaderCollect()) {
@@ -1888,8 +1906,9 @@ bool PipelineCache::RefreshGraphicsStages(PipelineSelection& sel) {
         }
         break;
     case AmdGpu::ShaderStageEnable::VgtStages::Vs:
-        bind_stage(HwStage::Vertex, SwStage::Vertex);
-        if (sel.compilation_pending) {
+        // DrawRecord requires a real vertex Info even when the proprietary driver
+        // accepts a pipeline without a vertex stage. Never publish an incomplete key.
+        if (!bind_stage(HwStage::Vertex, SwStage::Vertex) || sel.compilation_pending) {
             return false;
         }
         break;

@@ -1,4 +1,4 @@
-"""Production release 0.2.0: version, worker policy, icon and compatibility."""
+"""Production release 0.2.1: version, worker policy, icon and compatibility."""
 from pathlib import Path
 import unittest
 
@@ -11,11 +11,11 @@ class Release011(unittest.TestCase):
         build=(ANDROID/"build.gradle").read_text()
         main=(JAVA/"MainActivity.java").read_text()
         about=(JAVA/"AboutPanel.java").read_text()
-        # The fork's own releases show their number in the launcher (0.2.0-odin3: upstream 0.2.0 + fork).
-        self.assertIn("versionName '0.2.0-odin3'",build)
+        # The fork's own releases show their number in the launcher (0.2.1-odin3: upstream 0.2.0 + fork).
+        self.assertIn("versionName '0.2.1-odin3'",build)
         self.assertIn("versionCode 201",build)
         self.assertIn('text("v"+TlouDialogs.version(this)',main)
-        self.assertIn('String version="0.2.0-odin3"',about)
+        self.assertIn('String version="0.2.1-odin3"',about)
         self.assertIn('"royllll1999-hub"',about)
         self.assertNotIn('DAEDALUS  /  ANDROID',main)
         self.assertIn('artFrame.addView(artVersion,artBadge)',main)
@@ -48,7 +48,7 @@ class Release011(unittest.TestCase):
         build=(ANDROID/"build.gradle").read_text()
         workflow=(ROOT/".github/workflows/tlou-native-apk.yml").read_text()
         self.assertIn("applicationId 'com.daedalus.tlou.remastered'",build)
-        self.assertIn("versionName '0.2.0-odin3'",build)
+        self.assertIn("versionName '0.2.1-odin3'",build)
         self.assertIn("versionCode 201",build)
         self.assertIn("name: TLOU Bionic Full Native and APK",workflow)
         self.assertIn("tlou-ui-approval-log32-20261105",workflow)
@@ -57,7 +57,7 @@ class Release011(unittest.TestCase):
         self.assertIn("Restore signing identity used by existing installations",workflow)
         self.assertIn("app:assembleRelease",workflow)
         self.assertNotIn("app:assembleDebug",workflow)
-        self.assertIn("v0.2.0",(ROOT/"RELEASE_NOTES.md").read_text())
+        self.assertIn("v0.2.1",(ROOT/"RELEASE_NOTES.md").read_text())
 
 if __name__=="__main__":
     unittest.main()

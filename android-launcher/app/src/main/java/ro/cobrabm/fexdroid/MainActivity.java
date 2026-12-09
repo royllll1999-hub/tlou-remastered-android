@@ -53,7 +53,8 @@ public final class MainActivity extends Activity {
         for(String effect:PortSettings.EFFECTS)
             if(!prefs.contains(effect))
                 initial.putBoolean(effect,
-                    !effect.equals("omni_light_shadows") && !effect.equals("spot_light_shadows"));
+                    !effect.equals("omni_light_shadows") && !effect.equals("spot_light_shadows") &&
+                    !effect.equals("distant_geometry_lod") && !effect.equals("ssr"));
         // Preserve every previously selected shadow patch on upgrades. The
         // old one-time migration reset flags AFTER code was already compiled
         // into ARM64, causing an AOT launch failure. Fresh installs get OFF
@@ -174,6 +175,27 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(1));lp.topMargin=dp(6);lp.bottomMargin=dp(6);
         parent.addView(line,lp);
     }
+    /** Resize all on-screen buttons and their touch targets, preserving the saved layout. */
+    private void controlSizeSetting(LinearLayout parent) {
+        final int minPercent=75, maxPercent=160;
+        final int initial=Math.max(minPercent,Math.min(maxPercent,prefs.getInt("control_size","classic".equals(prefs.getString("control_style","action"))?120:100)));
+        TextView label=text(TlouLanguage.t(this,"Tamanho dos controles (%)")+": "+initial+"%",13,ACCENT);
+        parent.addView(label);
+        SeekBar seek=new SeekBar(this);
+        seek.setMax(maxPercent-minPercent);
+        seek.setProgress(initial-minPercent);
+        seek.setContentDescription(TlouLanguage.t(this,"Tamanho dos controles (%)"));
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar,int value,boolean user) {
+                final int percent=minPercent+value;
+                label.setText(TlouLanguage.t(MainActivity.this,"Tamanho dos controles (%)")+": "+percent+"%");
+                if(user)prefs.edit().putInt("control_size",percent).apply();
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        parent.addView(seek,new LinearLayout.LayoutParams(-1,dp(42)));
+    }
     private void languageChoice(LinearLayout parent) {
         TextView title=text("Idioma do aplicativo",15,TEXT);title.setTypeface(null,Typeface.BOLD);parent.addView(title);
         Spinner spinner=new Spinner(this,Spinner.MODE_DROPDOWN);
@@ -268,7 +290,6 @@ public final class MainActivity extends Activity {
             LinearLayout game=card(root,"SEU JOGO");
             gameInfo=text("",13,TEXT);gameInfo.setMaxLines(3);game.addView(gameInfo);
             add(game,"JOGAR",true,()->withAccess(()->prepareSelected(true)));
-            game.addView(text("PKG ou pasta extraída. Preparação automática no celular.",12,MUTED));
             add(game,"Escolher pasta do jogo",false,()->withAccess(()->pickFolder(PICK_GAME)));
             add(game,"Instalar por PKG",false,()->withAccess(()->pickFile(PICK_PKG)));
             TextView manual=text("Informar caminho da pasta",12,ACCENT);
@@ -276,7 +297,7 @@ public final class MainActivity extends Activity {
             option(game,"launch_direct","Entrar direto no jogo",
                 "Ao abrir o aplicativo, o jogo começa sozinho, sem passar por este menu.",false);
             LinearLayout updates=card(root,"ATUALIZAÇÃO DO JOGO");
-            updates.addView(text("Atualizações por PKG ou pasta são instaladas diretamente na pasta do jogo selecionado. Os arquivos originais substituídos não ficam disponíveis após a instalação; mantenha seu próprio backup.",12,MUTED));
+            updates.addView(text("A atualização substitui arquivos do jogo. Faça backup antes.",12,MUTED));
             add(updates,"Atualizar por PKG",false,()->withAccess(()->pickFile(PICK_UPDATE_PKG)));
             add(updates,"Atualizar por pasta",false,()->withAccess(()->pickFolder(PICK_UPDATE_FOLDER)));
             add(game,"Sair do aplicativo",false,this::finishAffinity);
@@ -294,6 +315,11 @@ public final class MainActivity extends Activity {
             divider(image);
             screenChoice(image);
             hint(image,"Ajustar mantém a proporção 16:9 com faixas pretas; Preencher estica a imagem para a tela inteira.");
+            divider(image);
+            choiceRow(image,"game_orientation_v3","Orientação da tela",
+                "Paisagem invertida gira a imagem 180°. Automática segue o sensor do aparelho. Aplica na hora.",
+                new String[]{"Paisagem","Paisagem invertida","Automática (sensor)"},
+                new String[]{"landscape","reverse","sensor"},"landscape");
             divider(image);
             option(image,"hair_dma","Iluminação correta de cabelo e barba (experimental)",
                 "Corrige cabelo e barba dourados em cenas escuras: os shaders deles leem as sombras do sol direto da memória do jogo, como no port para PC. Pode custar alguns FPS. Na primeira vez os shaders são preparados de novo (alguns travamentos curtos nos primeiros minutos). Reinicie o jogo para aplicar.",false);
@@ -347,6 +373,12 @@ public final class MainActivity extends Activity {
             divider(effects);
             option(effects,"spot_light_shadows","Desativar sombras de holofotes (1.11)",
                 "Sombras de lanternas e holofotes. Somente na versão 1.11; experimental.",false);
+            divider(effects);
+            option(effects,"distant_geometry_lod","Reduzir LOD da geometria distante (1.11)",
+                "Objetos distantes passam antes para modelos mais simples. Alivia a GPU em áreas abertas; pode haver troca de detalhe mais visível ao longe. Somente na versão 1.11.",false);
+            divider(effects);
+            option(effects,"ssr","Desativar SSR (1.11)",
+                "Reflexos em tela (poças, água e superfícies molhadas). Desligar alivia a GPU; reflexos ficam mais simples. Somente na versão 1.11.",false);
             add(effects,"Restaurar patches e resolução",false,()->{
                 SharedPreferences.Editor edit=prefs.edit().putString("resolution","original");
                 for(String key:PortSettings.EFFECTS)edit.putBoolean(key,false);
@@ -354,13 +386,27 @@ public final class MainActivity extends Activity {
                     .putString("output_mode","native");
                 edit.apply();buildHome();
             });
+            LinearLayout cheats=card(root,"CHEATS (1.11)");
+            option(cheats,"cheat_ammo","Munição infinita",
+                "Somente campanha, versão 1.11.",false);
+            divider(cheats);
+            option(cheats,"cheat_flashlight","Lanterna infinita",
+                "A lanterna não falha nem precisa ser sacudida. Somente campanha, versão 1.11.",false);
+            hint(cheats,"Pode exigir recompilar a CPU ARM64 uma vez. Reinicie o jogo para aplicar.");
+            add(cheats,"Desativar cheats",false,()->{
+                SharedPreferences.Editor edit=prefs.edit();
+                for(String key:PortSettings.CHEATS)edit.putBoolean(key,false);
+                edit.apply();buildHome();
+            });
         } else if(currentTab.equals("performance")) {
             LinearLayout cpu=card(root,"CPU E DESEMPENHO");
             cpu.addView(text("Processador: ARM64 recompilado (AOT). Compilação obrigatória antes de jogar.",13,TEXT));
             boolean nativeCompiled=RuntimeAot.hasCompletedVariantBuild(this);
+            boolean needsRepair=RuntimeAot.needs100EntryRepair(
+                this,new File(getFilesDir(),"tlou-prepared"));
             cpu.addView(text(TlouLanguage.t(this,"CPU ARM64: ")+TlouLanguage.t(this,
-                nativeCompiled?"já compilada":"ainda não compilada")
-                +TlouLanguage.t(this,". A compilação inclui todos os patches e resoluções 1.11. Alterar opções não exige recompilar; atualizações do jogo ou do compilador podem exigir."),12,MUTED));
+                needsRepair?"reparo de entradas pendente":
+                nativeCompiled?"já compilada":"ainda não compilada"),12,MUTED));
             add(cpu,"Compilar CPU ARM64",false,
                 ()->withAccess(this::buildSelectedAot));
             hint(cpu,"O ARM64 AOT executa código recompilado diretamente. O compilador prepara todas as variantes de patches da versão 1.11 e evita recompilações ao trocar opções.");
@@ -409,6 +455,13 @@ public final class MainActivity extends Activity {
                 "Cor dos botões virtuais na tela.",
                 new String[]{"Verde oliva","Âmbar","Branco","Vermelho","Azul"},
                 new String[]{"olive","amber","white","red","blue"},"olive");
+            divider(touch);
+            choiceRow(touch,"control_style","Estilo dos controles",
+                "Ação TLOU: botões no estilo do jogo. PlayStation clássico: layout de controle tradicional.",
+                new String[]{"Ação TLOU","PlayStation clássico"},
+                new String[]{"action","classic"},"action");
+            divider(touch);
+            controlSizeSetting(touch);
             hint(touch,"Editar posição dos botões: deslize da borda esquerda para abrir o menu.");
             LinearLayout hud=card(root,"HUD DE DESEMPENHO");
             option(hud,"hud_visible","Mostrar FPS",
@@ -492,7 +545,30 @@ public final class MainActivity extends Activity {
     /** Every update source (PKG or folder) converges on one transactional physical install.
      * The extracted PKG is only a temporary staging source, NEVER a persisted overlay.
      */
+    private static String bootSha256(File boot) throws Exception {
+        java.security.MessageDigest digest=java.security.MessageDigest.getInstance("SHA-256");
+        try(java.io.InputStream stream=new java.io.BufferedInputStream(
+                new java.io.FileInputStream(boot))) {
+            byte[] bytes=new byte[1024*1024];
+            int length;
+            while((length=stream.read(bytes))!=-1)digest.update(bytes,0,length);
+        }
+        StringBuilder hash=new StringBuilder(64);
+        for(byte value:digest.digest())
+            hash.append(String.format(java.util.Locale.ROOT,"%02x",value&255));
+        return hash.toString();
+    }
+
+    private static final class MigrationWouldInvalidateAot extends IOException {
+        MigrationWouldInvalidateAot(String message) { super(message); }
+    }
+
     private void installPhysicalUpdate(File game,File patch) throws Exception {
+        installPhysicalUpdate(game,patch,false);
+    }
+
+    private void installPhysicalUpdate(File game,File patch,
+                                       boolean preserveExistingAot) throws Exception {
         if(game.getCanonicalFile().equals(patch.getCanonicalFile()))
             throw new IOException("A atualização deve ser diferente da pasta do jogo.");
         // Validate title, update and game assets BEFORE mutating the base.
@@ -502,15 +578,39 @@ public final class MainActivity extends Activity {
         String expected=source==null?"":source.optString("update_version","");
         if(expected.isEmpty() || "null".equals(expected))
             throw new IOException("Atualização não reconhecida; pasta do jogo preservada.");
+        String compiledBootHash="";
+        if(preserveExistingAot) {
+            // A previous 1.11 native compilation was created from the
+            // combined base + update. Moving the files must not invalidate it.
+            File report=new File(TsoProfile.work(this),"aot-report.json");
+            if(report.isFile()) {
+                org.json.JSONObject aotReport=new org.json.JSONObject(
+                    new String(java.nio.file.Files.readAllBytes(report.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8));
+                if("1.11".equals(aotReport.optString("version")) &&
+                   "aarch64_generated_native_ready".equals(aotReport.optString("status")))
+                    compiledBootHash=aotReport.optString("input_boot_sha256","");
+            }
+            if(compiledBootHash.length()==64 &&
+               !compiledBootHash.equalsIgnoreCase(
+                    bootSha256(new File(preview,"boot-linked.bin"))))
+                throw new MigrationWouldInvalidateAot(
+                    "A preparação 1.11 já difere da CPU ARM64 compilada. Mantendo o update separado.");
+        }
         try(SaveArchive.Guard guard=SaveArchive.lock(new File(getFilesDir(),"tlou/user"))) {
             try(UpdateInPlace.Transaction transaction=UpdateInPlace.apply(game,patch,this::update)) {
                 File prepared=tools.prepare(game,null,this::update);
                 org.json.JSONObject record=GameInstallState.marker(prepared);
                 if(record==null || !expected.equals(record.optString("version")))
                     throw new IOException("Versão instalada não corresponde ao update; alteração revertida.");
-                // Commit only after the real on-disk game and standalone
-                // preparation are verified. No reference to the update source
-                // is retained; deleting temporary PKG extraction is safe.
+                if(preserveExistingAot && compiledBootHash.length()==64 &&
+                   !compiledBootHash.equalsIgnoreCase(
+                        bootSha256(new File(prepared,"boot-linked.bin"))))
+                    throw new MigrationWouldInvalidateAot(
+                        "A migração modificaria o executável usado pela CPU ARM64 1.11. Update mantido separado.");
+                // Only commit after matching BOTH the installed version and
+                // the existing ARM64 boot hash. Transaction close rolls back
+                // every changed base-game file on any failure.
                 transaction.commit();
                 prefs.edit().remove("update_game").remove("update_path")
                     .putString("game_path",game.getAbsolutePath())
@@ -553,33 +653,51 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * 0.2.0 migration: older launchers kept 01.11 in a separate --update
-     * folder. Before starting the native compiler, merge that update into the
-     * original game directory, transactionally, and prepare WITHOUT --update.
-     * Save data and external update sources are never removed. No silent
-     * downgrade to 01.00 and no partial copy on failure.
+     * Automatic 1.11 migration is conditional on the actual PS4 param.sfo:
+     * a folder already at 1.11 is never updated twice, while a 1.00 base
+     * with a valid separate 1.11 update is migrated transactionally.
+     * Existing ARM64 1.11 code is protected by comparing its original
+     * boot-linked.bin SHA-256 before committing the physical update.
      */
     private File prepareForNativeAot(File game) throws Exception {
-        File legacy=updateForGame(game);
-        if(legacy!=null) {
-            update("Migrando atualização antiga 1.11 para a pasta do jogo…");
-            RunLog.write(this,"Migrando update legado: "+legacy+" -> "+game);
-            File preview=tools.prepare(game,legacy,this::update);
-            org.json.JSONObject marker=GameInstallState.marker(preview);
-            if(marker==null || !"01.11".equals(marker.optString("update_version","")))
-                throw new IOException("A atualização antiga não é 1.11; migração automática recusada.");
-            installPhysicalUpdate(game,legacy);
-            RunLog.write(this,"Migração 1.11 concluída; preparando sem --update.");
+        String physicalVersion=Ps4SfoVersion.fromInstalledFolder(game);
+        if("1.11".equals(physicalVersion)) {
+            // Ignore a legacy update_path or stale .previous marker.
+            // Physical 1.11 is already current and its compiled AOT stays put.
+            File prepared=tools.prepare(game,null,this::update);
+            RunLog.write(this,"Jogo já está em 1.11. Migração desnecessária; CPU ARM64 preservada.");
+            return prepared;
         }
-        // A physically merged game must always be prepared from its base
-        // folder; the previous --update path is no longer used.
-        File prepared=tools.prepare(game,null,this::update);
-        if(legacy!=null) {
-            org.json.JSONObject marker=GameInstallState.marker(prepared);
-            if(marker==null || !"01.11".equals(marker.optString("version","")))
-                throw new IOException("Atualização 1.11 não confirmada após migração.");
+        if(!"1.00".equals(physicalVersion))
+            throw new IOException("Versão PS4 não reconhecida: "+physicalVersion);
+        File installedUpdate=updateForGame(game);
+        if(installedUpdate==null) {
+            File prepared=tools.prepare(game,null,this::update);
+            RunLog.write(this,"Jogo 1.00 sem update 1.11: execução e compilação não suportadas.");
+            return prepared;
         }
-        return prepared;
+        if(!"1.11".equals(Ps4SfoVersion.fromFolder(installedUpdate)))
+            throw new IOException("O update selecionado não é 1.11; pasta base 1.00 preservada.");
+        update("Migrando automaticamente a atualização 1.11 para a pasta do jogo…");
+        try {
+            installPhysicalUpdate(game,installedUpdate,true);
+            File prepared=tools.prepare(game,null,this::update);
+            if(!"1.11".equals(Ps4SfoVersion.fromFolder(game)) ||
+               !"111".equals(TsoProfile.gameCode(GameInstallState.marker(prepared))))
+                throw new IOException("Migração 1.11 não confirmada após instalação.");
+            RunLog.write(this,"Migração automática 1.00 → 1.11 concluída, CPU ARM64 preservada.");
+            return prepared;
+        } catch(MigrationWouldInvalidateAot unsafe) {
+            // Do not make the user recompile 75k ARM64 units just because the
+            // physical update maps the executable differently. Keep playing
+            // via the established 1.11 overlay and retry migration only if safe.
+            RunLog.write(this,"Migração física adiada: "+unsafe.getMessage());
+            update("Atualização 1.11 mantida separada para preservar a CPU ARM64 compilada.");
+            File prepared=tools.prepare(game,installedUpdate,this::update);
+            if(!"111".equals(TsoProfile.gameCode(GameInstallState.marker(prepared))))
+                throw new IOException("O update 1.11 não está ativo.");
+            return prepared;
+        }
     }
 
     private void exportLogs() {
@@ -664,11 +782,15 @@ public final class MainActivity extends Activity {
             // store a separate update_path.
             File base=GameInstallState.base(selected());
             File prepared=launch?prepareForNativeAot(base):
-                tools.prepare(base,updateForGame(base),this::update);
+                tools.prepare(base,"1.11".equals(Ps4SfoVersion.fromInstalledFolder(base)) ? null : updateForGame(base),this::update);
             SharedPreferences.Editor saved=prefs.edit()
                 .putString("game_path",base.getAbsolutePath())
                 .putString("prepared_path",prepared.getAbsolutePath());
             saved.apply();
+            // A 1.00 base with an installed 1.11 update was already
+            // resolved/migrated by prepareForNativeAot(). Only the effective
+            // unsupported 1.00 image is blocked, before any AOT work.
+            if(blockUnsupported100Prepared(prepared))return;
             update("Pronto para jogar.");
             if(launch) {
                 try {
@@ -676,7 +798,7 @@ public final class MainActivity extends Activity {
                     if(!check.pendingCodePatches.isEmpty())
                         throw new IOException("Biblioteca ARM64 desatualizada.");
                 } catch(Exception aotProblem) {
-                    RunLog.failure(this,"AOT não pronto; compilação obrigatória",aotProblem);
+                    RunLog.failure(this,"AOT 1.11 não pronto",aotProblem);
                     prefs.edit().putBoolean("launch_direct",false).apply();
                     runOnUiThread(()->{
                         if(!isDestroyed())showAotUnavailable(prepared,aotProblem);
@@ -687,10 +809,32 @@ public final class MainActivity extends Activity {
             }
         });
     }
+    private boolean blockUnsupported100Prepared(File prepared) throws Exception {
+        // The effective version includes valid 1.11 update overlays, so
+        // choosing an original 1.00 base with the 1.11 update remains valid.
+        if(!"100".equals(TsoProfile.gameCode(GameInstallState.marker(prepared))))
+            return false;
+        prefs.edit().putBoolean("launch_direct",false).apply();
+        RunLog.write(this,"Jogo 1.00 não suportado: atualize para 1.11. "+
+            "Bloqueados o lançamento, a recompilação e o reparo AOT 1.00.");
+        update("Versão 1.00 não suportada");
+        runOnUiThread(()->{
+            if(isFinishing()||isDestroyed())return;
+            TlouDialogs.show(this,new AlertDialog.Builder(this)
+                .setTitle(TlouLanguage.t(this,"Versão 1.00 não suportada"))
+                .setMessage(TlouLanguage.t(this,
+                    "The Last of Us Remastered 1.00 não é suportado nesta versão do aplicativo. Atualize o jogo para a versão 1.11 para poder jogar."))
+                .setPositiveButton(TlouLanguage.t(this,"OK"),null));
+        });
+        return true;
+    }
+
     private void startPreparedGame(File prepared) {
         runOnUiThread(()->{
             if(isDestroyed())return;
             try {
+                if(blockUnsupported100Prepared(prepared))return;
+                TsoProfile.requireSupported111(prepared);
                 RunLog.write(this,"Preparação verificada. Abrindo GameActivity: "+prepared);
                 Intent i=new Intent(this,GameActivity.class);
                 i.putExtra("prepared_path",prepared.getAbsolutePath());
@@ -738,9 +882,11 @@ public final class MainActivity extends Activity {
         task("Compilando patches e CPU ARM64…",()->{
             File base=GameInstallState.base(selected());
             File prepared=prepareForNativeAot(base);
+            if(blockUnsupported100Prepared(prepared))return;
+            TsoProfile.requireSupported111(prepared);
             update("Compilando a CPU ARM64 com todos os patches disponíveis…");
             File result=tools.buildExperimentalAot(prepared,this::update);
-            File coverageFile=new File(TsoProfile.work(this),"aot-report.json");
+            File coverageFile=new File(TsoProfile.workForPrepared(this,prepared),"aot-report.json");
             org.json.JSONObject coverageReport=new org.json.JSONObject(
                 new String(Files.readAllBytes(coverageFile.toPath()),
                     java.nio.charset.StandardCharsets.UTF_8));
@@ -748,7 +894,7 @@ public final class MainActivity extends Activity {
             int valid=coverage.getInt("estimated_usable_units");
             int unsupported=coverage.getInt("unsupported_units");
             // Never advertise or launch a stale library after a recompilation.
-            String pending=RuntimeAot.pendingSelectedPatches(this);
+            String pending=RuntimeAot.pendingSelectedPatches(this,prepared);
             if(!pending.isEmpty())throw new IOException(
                 "A recompilação não aplicou todos os patches: "+pending+
                 ". Verifique o relatório antes de jogar.");
@@ -758,7 +904,7 @@ public final class MainActivity extends Activity {
             prefs.edit().putString("prepared_path",prepared.getAbsolutePath()).apply();
             String message=TlouLanguage.t(this,"CPU ARM64 atualizada: ")+valid+
                 TlouLanguage.t(this," unidades válidas, ")+unsupported+
-                TlouLanguage.t(this," ainda não suportadas. Todas as variantes de patches 1.11 disponíveis.");
+                TlouLanguage.t(this," ainda não suportadas. Variantes de patches da versão do jogo disponíveis.");
             RunLog.write(this,"CPU ARM64 recompilada e patches conferidos: "+
                 message+" biblioteca="+result);
             update(message);

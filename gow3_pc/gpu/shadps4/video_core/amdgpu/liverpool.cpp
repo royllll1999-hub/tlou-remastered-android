@@ -7,6 +7,7 @@
 #endif
 #include <array>
 #include <map>
+#include <memory>
 #include <string>
 #include <fmt/format.h>
 #include <chrono>
@@ -35,6 +36,7 @@
 #include "core/memory.h"
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/amdgpu/tlou_eop_batch_policy.h"
 #include "gow3_write_log.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/pm4_packet_checksum.h"
@@ -336,15 +338,6 @@ void Liverpool::Process(std::stop_token stoken) {
     }
 }
 
-// gow3 21 Oct 2026 (GPU worker): GOW3_READBACK_WAKE=1 (see the idle loop in ProcessLoop). The
-// scheduler's priority thread wakes the command thread when the GPU has passed a readback; the
-// target is cleared before the Liverpool goes away.
-namespace {
-std::mutex g_readback_wake_mutex;
-Liverpool* g_readback_wake_target = nullptr; ///< guarded by g_readback_wake_mutex
-bool g_readback_woken = false;               ///< guarded by the target's submit_mutex
-} // namespace
-
 void Liverpool::ProcessLoop(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
 #ifdef __ANDROID__
@@ -388,29 +381,42 @@ void Liverpool::ProcessLoop(std::stop_token stoken) {
         }
         return on;
     }();
-    if (readback_wake) {
-        std::scoped_lock guard{g_readback_wake_mutex};
-        g_readback_wake_target = this;
+    // A scheduler callback can outlive this loop. Keep the target specific to
+    // this session and detach it under the same lock the callback uses.
+    struct ReadbackWake {
+        std::mutex mutex;
+        Liverpool* target = nullptr;
+        bool signaled = false; // guarded by the target's submit_mutex
+    };
+    const auto wake = readback_wake ? std::make_shared<ReadbackWake>() : nullptr;
+    if (wake) {
+        wake->target = this;
     }
     struct WakeTargetReset {
-        bool on;
+        ReadbackWake* wake;
         ~WakeTargetReset() {
-            if (on) {
-                std::scoped_lock guard{g_readback_wake_mutex};
-                g_readback_wake_target = nullptr;
+            if (wake) {
+                std::scoped_lock guard{wake->mutex};
+                wake->target = nullptr;
             }
         }
-    } wake_target_reset{readback_wake};
+    } wake_target_reset{wake.get()};
     u64 wake_armed_tick = 0;
+    u64 readback_completions = 0;
+    u64 readback_timeouts = 0;
+    u64 readback_work_arrivals = 0;
+    auto last_wake_report = std::chrono::steady_clock::now();
 
     while (!stoken.stop_requested()) {
         {
             const auto idle_start = std::chrono::steady_clock::now();
             std::unique_lock lk{submit_mutex};
+            bool serviced_readbacks = false;
             // gow3: fences waiting for ray-cast readbacks are written when those land: poll for
             // them while there is nothing else to do (the guest may wait on such a fence first).
             while (rasterizer && rasterizer->GetBufferCache().HasDeferredSignals() &&
                    !(num_commands || num_submits || submit_done) && !stoken.stop_requested()) {
+                serviced_readbacks = true;
                 lk.unlock();
                 // Multithreaded rendering: the draw recording thread finishes first (it owns the
                 // readbacks while it runs; nothing new reaches it while this thread is idle).
@@ -421,16 +427,16 @@ void Liverpool::ProcessLoop(std::stop_token stoken) {
                     rasterizer->Flush();
                 }
                 rasterizer->GetBufferCache().PollReadbacksNow();
-                if (readback_wake) {
+                if (wake) {
                     auto& scheduler = rasterizer->GetRuntime().GetScheduler();
                     const u64 tick = rasterizer->GetBufferCache().OldestPendingReadbackTick();
                     if (tick != 0 && tick != wake_armed_tick && tick < scheduler.CurrentTick()) {
                         wake_armed_tick = tick;
-                        scheduler.DeferPriorityOperationAt(tick, [] {
-                            std::scoped_lock guard{g_readback_wake_mutex};
-                            if (Liverpool* target = g_readback_wake_target) {
+                        scheduler.DeferPriorityOperationAt(tick, [wake] {
+                            std::scoped_lock guard{wake->mutex};
+                            if (Liverpool* target = wake->target) {
                                 std::scoped_lock target_lock{target->submit_mutex};
-                                g_readback_woken = true;
+                                wake->signaled = true;
                                 target->submit_cv.notify_all();
                             }
                         });
@@ -438,14 +444,35 @@ void Liverpool::ProcessLoop(std::stop_token stoken) {
                 }
                 lk.lock();
                 if (rasterizer->GetBufferCache().HasDeferredSignals()) {
-                    if (readback_wake) {
-                        submit_cv.wait_for(lk, std::chrono::milliseconds{1}, [this] {
-                            return std::exchange(g_readback_woken, false) || num_commands ||
-                                   num_submits || submit_done;
+                    if (wake) {
+                        const bool notified = submit_cv.wait_for(lk, std::chrono::milliseconds{1},
+                                                                [this, &wake] {
+                            return wake->signaled || num_commands || num_submits || submit_done;
                         });
+                        if (std::exchange(wake->signaled, false)) {
+                            ++readback_completions;
+                        } else if (notified) {
+                            ++readback_work_arrivals;
+                        } else {
+                            ++readback_timeouts;
+                        }
                     } else {
                         submit_cv.wait_for(lk, std::chrono::milliseconds{1});
                     }
+                }
+            }
+            if (serviced_readbacks) {
+                const auto now = std::chrono::steady_clock::now();
+                Gow3Stats::gpu_idle_readback_ns.fetch_add(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(now - idle_start).count(),
+                    std::memory_order_relaxed);
+                if (wake && now - last_wake_report >= std::chrono::seconds{5}) {
+                    std::printf("TLOU readback wake: gpu=%llu timeout=%llu work=%llu\n",
+                                static_cast<unsigned long long>(readback_completions),
+                                static_cast<unsigned long long>(readback_timeouts),
+                                static_cast<unsigned long long>(readback_work_arrivals));
+                    readback_completions = readback_timeouts = readback_work_arrivals = 0;
+                    last_wake_report = now;
                 }
             }
             Common::CondvarWait(submit_cv, lk, stoken,
@@ -530,6 +557,12 @@ void Liverpool::ProcessLoop(std::stop_token stoken) {
         // decoded (num_submits 0) is not done until then (work_retired).
         if (rasterizer) {
             rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonSubmissionEnd);
+#ifdef __ANDROID__
+            // No additional decoded work is guaranteed to follow. Close the
+            // batch here rather than making a guest wait on an unsubmitted tick.
+            if(rasterizer->GetBufferCache().HasUnsubmittedReadback())
+                rasterizer->Flush();
+#endif
             rasterizer->WaitDeferredSignals();
         }
         {
@@ -884,6 +917,77 @@ void SignalEop(const PM4CmdEventWriteEop& eop) {
         [] { SignalEopInterrupt(); });
 }
 
+// Batch actual readbacks, NOT their guest-visible signals. Each producer's
+// copy, snapshot, page protection and fence callback remain in original order.
+// Android's small EOP/RELEASE_MEM submissions cost hundreds of ms per 5 s.
+// Bound the open tick by the tested EopBatchPolicy count and age limits.
+// A natural submit changes the tick and starts a new group.
+// Guest idle, faults, and unmet PM4 waits retain explicit submission paths.
+static void SubmitDeferredReadbacks(Vulkan::Rasterizer& rasterizer, bool compute) {
+#ifdef __ANDROID__
+    static const bool batch = [] {
+        const char* env = std::getenv("GOW3_RAYCAST_FLUSH");
+        return !env || std::string_view{env} != "immediate";
+    }();
+    if (batch) {
+        struct State {
+            AmdGpu::Detail::EopBatchPolicy policy;
+            u64 eop{}, releases{}, flushes{}, grouped{}, count_flushes{}, age_flushes{};
+            std::chrono::steady_clock::time_point report{};
+        };
+        static thread_local State state;
+        const auto now=std::chrono::steady_clock::now();
+        const u64 tick=rasterizer.GetRuntime().GetScheduler().CurrentTick();
+        const u64 now_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            now.time_since_epoch()).count();
+        if(compute)++state.releases;else ++state.eop;
+        const auto limit=state.policy.ObserveLimit(tick,now_ns);
+        using Limit=AmdGpu::Detail::EopBatchPolicy::Limit;
+        if(limit!=Limit::None) {
+            ++state.flushes;
+            if(limit==Limit::Count)++state.count_flushes;else ++state.age_flushes;
+            rasterizer.Flush();
+        } else {
+            ++state.grouped;
+        }
+        if(state.report.time_since_epoch().count()==0)state.report=now;
+        if(now-state.report>=std::chrono::seconds(5)) {
+            std::printf("TLOU EOP batching (5 s): graphics=%llu compute=%llu deferred-immediate-flush=%llu cap-flush=%llu count=%llu age=%llu\n",
+                (unsigned long long)state.eop,(unsigned long long)state.releases,
+                (unsigned long long)state.grouped,(unsigned long long)state.flushes,
+                (unsigned long long)state.count_flushes,(unsigned long long)state.age_flushes);
+            state.eop=state.releases=state.grouped=state.flushes=state.count_flushes=state.age_flushes=0;
+            state.report=now;
+        }
+        return;
+    }
+#else
+    static const bool lazy = [] {
+        const char* env = std::getenv("GOW3_RAYCAST_FLUSH");
+        return env && std::string_view{env} == "lazy";
+    }();
+    if(!compute && lazy)return;
+#endif
+    rasterizer.Flush();
+}
+
+// An unmet GPU wait can yield while num_submits is still nonzero, so it may
+// never enter the existing idle flush loop. Once the draw pipe has drained,
+// submit any open readback tick before yielding; never publish a fence early.
+static void FlushReadbacksBeforeYield(Vulkan::Rasterizer* rasterizer) {
+#ifdef __ANDROID__
+    if(!rasterizer || !rasterizer->DrawPipeIdle())return;
+    auto& cache=rasterizer->GetBufferCache();
+    if(!cache.HasDeferredSignals())return;
+    if(cache.HasUnsubmittedReadback())rasterizer->Flush();
+    // Completion may arrive while all PM4 queues are yielded; the regular
+    // throttled poll lands it without another forced wait.
+    cache.PollReadbacks();
+#else
+    (void)rasterizer;
+#endif
+}
+
 // gow3: end-of-pipe/-shader events run in order with the draws (Rasterizer::RunInOrder: on
 // the draw recording thread when the draw pipeline is in use).
 void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
@@ -1025,13 +1129,7 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
             // Radeon iGPU the GPU idles ~0.4 ms at every submission boundary. When the guest
             // blocks on the fence before submitting more, the idle loop in Process flushes them
             // at once (HasUnsubmittedReadback); otherwise they go with the next submission.
-            static const bool lazy_flush = [] {
-                const char* env = std::getenv("GOW3_RAYCAST_FLUSH");
-                return env && std::string_view{env} == "lazy";
-            }();
-            if (results_pending && !lazy_flush) {
-                rasterizer.Flush();
-            }
+            if (results_pending) SubmitDeferredReadbacks(rasterizer, false);
             return;
         }
         if (wait_readbacks) {
@@ -1105,9 +1203,7 @@ void RunComputeReleaseMem(Vulkan::Rasterizer& rasterizer, const u8* data) {
         if (cache.DeferUntilLastReadback(deferred_signal, label,
                                          qword ? release.packet.DataQWord() : release.packet.DataDWord(),
                                          qword ? 8 : 4)) {
-            if (results_pending) {
-                rasterizer.Flush(); // the GPU starts on them now (RunEventWriteEop)
-            }
+            if (results_pending) SubmitDeferredReadbacks(rasterizer, true);
             return;
         }
         // Not deferred after all: written now, in order.
@@ -1278,7 +1374,56 @@ void RunWriteData(Vulkan::Rasterizer& rasterizer, const u8* data) {
 }
 
 void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
-    const auto& event_eos = *reinterpret_cast<const PM4CmdEventWriteEos*>(data);
+    const auto event_eos = *reinterpret_cast<const PM4CmdEventWriteEos*>(data);
+    const auto signal = [event_eos] {
+        event_eos.SignalFence([](void* address, u64 value, u32 num_bytes) {
+            auto* memory = Core::Memory::Instance();
+            Gow3WriteLog::Note(reinterpret_cast<u64>(address), &value, num_bytes, Gow3WriteLog::Fence);
+            if (!memory->TryWriteBacking(address, &value, num_bytes)) {
+                const Vulkan::GpuWriteSite site{5};
+                memcpy(address, &value, num_bytes);
+            }
+        });
+    };
+#ifdef __ANDROID__
+    static const bool ordered_eos = [] {
+        const char* env = std::getenv("TLOU_ORDERED_EOS");
+        return !env || env[0] != '0';
+    }();
+    // Preserve ordered publication of guest-visible writes. Do not relax
+    // GDS, an active label-page hazard, image downloads or same-label deferred fences.
+    using Block = Vulkan::Rasterizer::EosBlock;
+    const auto label = event_eos.Address<VAddr>();
+    const bool eligible = ordered_eos &&
+        event_eos.command == PM4CmdEventWriteEos::Command::SignalFence &&
+        label && !(label & 3) && Vulkan::DrawPipe::OnStageB() &&
+        !Gow3Toggle::Disabled(Gow3Toggle::RecorderFences);
+    const auto block = eligible ? rasterizer.SimpleEosBlock(label) : Block::Direct;
+    struct EosCounts {
+        std::array<u64, 6> reasons{};
+        u64 events{};
+        std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+    };
+    static thread_local EosCounts counts;
+    ++counts.reasons[static_cast<u32>(block)];
+    if ((++counts.events & 1023) == 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - counts.since >= std::chrono::seconds(5)) {
+            const auto& r = counts.reasons;
+            std::printf("TLOU EOS paths: recorder=%llu direct=%llu queued-page=%llu deferred-fence=%llu label-page=%llu image=%llu\n",
+                (unsigned long long)r[0], (unsigned long long)r[1],
+                (unsigned long long)r[2], (unsigned long long)r[3],
+                (unsigned long long)r[4], (unsigned long long)r[5]);
+            counts = EosCounts{};
+        }
+    }
+    if (block == Block::None) {
+        rasterizer.NoteLabelAfterDma(2);
+        rasterizer.NoteLabelWrite(label, 4);
+        rasterizer.SignalAfterHostCopies(signal);
+        return;
+    }
+#endif
     // Copies deferred to the recording thread precede writes the guest sees.
     rasterizer.WaitHostCopies();
     rasterizer.WaitDeferredSignals();
@@ -1286,14 +1431,7 @@ void RunEventWriteEos(Vulkan::Rasterizer& rasterizer, const u8* data) {
     rasterizer.NoteLabelAfterDma(2);
     rasterizer.NoteLabelWrite(event_eos.Address<VAddr>(), 4);
     NoteOvertake(rasterizer, "end-of-shader label", event_eos.Address<VAddr>());
-    event_eos.SignalFence([](void* address, u64 value, u32 num_bytes) {
-        auto* memory = Core::Memory::Instance();
-        Gow3WriteLog::Note(reinterpret_cast<u64>(address), &value, num_bytes, Gow3WriteLog::Fence);
-        if (!memory->TryWriteBacking(address, &value, num_bytes)) {
-            const Vulkan::GpuWriteSite site{5};
-            memcpy(address, &value, num_bytes);
-        }
-    });
+    signal();
     if (event_eos.command == PM4CmdEventWriteEos::Command::GdsStore) {
         ASSERT(event_eos.size == 1);
         rasterizer.Finish();
@@ -2503,6 +2641,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                         continue;
                     }
+                    FlushReadbacksBeforeYield(rasterizer);
                     YIELD_GFX();
                 }
                 g_gfx_wait.store(nullptr, std::memory_order_release);
@@ -2769,7 +2908,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             (opcode == PM4ItOpcode::IndirectBuffer && SkipIbDrain()) ||
             targeted_compute_wait;
         const bool would_drain =
-            rasterizer && opcode != PM4ItOpcode::Nop && opcode != PM4ItOpcode::SetShReg &&
+            rasterizer && rasterizer->HasDrawPipe() &&
+            opcode != PM4ItOpcode::Nop && opcode != PM4ItOpcode::SetShReg &&
             opcode != PM4ItOpcode::SetQueueReg && opcode != PM4ItOpcode::DispatchDirect &&
             opcode != PM4ItOpcode::DispatchIndirect && opcode != PM4ItOpcode::ReleaseMem &&
             !pipelined_wait;
@@ -3096,6 +3236,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
                             NoteComputeWaitDrain(*wait_reg_mem, wait_reg_mem->Test(regs.reg_array));
                             continue;
                         }
+                        FlushReadbacksBeforeYield(rasterizer);
                         YIELD_ASC(vqid);
                     }
                 }

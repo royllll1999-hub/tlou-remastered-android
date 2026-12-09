@@ -11,7 +11,7 @@ android {
         // for legacy target SDK. Keep separate from SDK version for compilation.
         targetSdk 28
         versionCode 201
-        versionName '0.2.0-odin3'
+        versionName '0.2.1-odin3'
     }
     // Reuse the same keystore as the previous TSO experimental APK.
     // No new debug key may be generated for an update.
@@ -29,7 +29,7 @@ android {
         // never replace the user's stable signed installation or its saves.
         debug {
             applicationIdSuffix '.aotnative2'
-            versionNameSuffix '-AOT-native-v2'
+            // Keep the AOTNative v2 app ID and signing certificate, but show only 0.2.1.
             signingConfig signingConfigs.debug
         }
     }
@@ -61,3 +61,11 @@ dependencies {
     testImplementation 'org.robolectric:robolectric:4.14.1'
 }
 android.testOptions.unitTests.includeAndroidResources = true
+// Robolectric resolves instrumented Android SDK artifacts at TEST RUNTIME,
+// outside Gradle's dependencyResolutionManagement repositories. Use the same
+// Maven Central mirror used for the ordinary dependencies to avoid intermittent
+// HTTP 429s from repo.maven.apache.org during GitHub Actions.
+android.testOptions.unitTests.all {
+    systemProperty 'robolectric.dependency.repo.url',
+                   'https://maven-central.storage-download.googleapis.com/maven2/'
+}

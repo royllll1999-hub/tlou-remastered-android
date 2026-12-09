@@ -1034,6 +1034,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         const vk::ImageBlit blit =
             MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height);
 #ifdef __ANDROID__
+        // Android Activity is the sole orientation authority. Rotating only
+        // the guest image here inverts it relative to touch controls/HUD and
+        // defeats the landscape/reverse/sensor settings on the proprietary ICD.
         // The fitted frame is already surrounded by black bars INSIDE the
         // AHardwareBuffer. Send the actual scene rectangle with its FRAME.
         // On Android, Fill Screen crops this exact source rectangle before

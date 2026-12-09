@@ -56,6 +56,7 @@ Scheduler::Scheduler(const Instance& instance, bool threaded_recording)
 #if TRACY_GPU_ENABLED
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
+    InitDriverProbe();
     AllocateWorkerCommandBuffers();
     priority_pending_ops_thread =
         std::jthread(std::bind_front(&Scheduler::PriorityPendingOpsThread, this));
@@ -225,18 +226,79 @@ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
 extern "C" char __ImageBase;
 #endif
 static bool OrderWaitStatsEnabled() {
-    static const bool on = std::getenv("GOW3_PROFILE") != nullptr;
+    static const bool on = [] {
+        const char* e=std::getenv("TLOU_DRIVER_WAIT_PROFILE");
+        return std::getenv("GOW3_PROFILE") != nullptr || (e && e[0]=='1');
+    }();
     return on;
 }
-static void NoteOrderWait(int kind, std::chrono::steady_clock::time_point start) {
+using OrderClock = std::chrono::steady_clock;
+static u64 OrderNs(OrderClock::duration duration) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+}
+
+static void NoteOrderWait(int kind, OrderClock::time_point start, OrderClock::time_point now,
+                          std::source_location copy_caller = {}, u64 publish_ns = 0) {
+    // Distinguish the four actual ordering costs without enabling the full
+    // per-task profiler, taking its global lock, or resolving stack symbols.
+    static const bool detailed=std::getenv("GOW3_PROFILE")!=nullptr;
+    if (!detailed) {
+        struct CopyWait {
+            std::source_location caller;
+            u64 calls{}, ns{}, publish_ns{};
+        };
+        struct Totals {
+            std::array<u64,4> calls{}, ns{};
+            std::array<CopyWait,16> copy_sites{};
+            CopyWait other_copies{};
+            OrderClock::time_point last=OrderClock::now();
+        };
+        static thread_local Totals totals;
+        const u64 elapsed = OrderNs(now - start);
+        ++totals.calls[kind];
+        totals.ns[kind] += elapsed;
+        if (copy_caller.line()) {
+            auto site = std::ranges::find_if(totals.copy_sites, [&](const CopyWait& entry) {
+                return !entry.calls || (entry.caller.line() == copy_caller.line() &&
+                    std::string_view{entry.caller.file_name()} == copy_caller.file_name());
+            });
+            auto& entry = site != totals.copy_sites.end() ? *site : totals.other_copies;
+            entry.caller = site != totals.copy_sites.end() ? copy_caller : std::source_location{};
+            ++entry.calls;
+            entry.ns += elapsed;
+            entry.publish_ns += publish_ns;
+        }
+        if(now-totals.last>=std::chrono::seconds(5)) {
+            std::printf("TLOU host order (5 s per-thread): signal=%llu/%.2fms recorder=%llu/%.2fms copy-worker=%llu/%.2fms chained=%llu/%.2fms\n",
+                (unsigned long long)totals.calls[0],totals.ns[0]/1e6,
+                (unsigned long long)totals.calls[1],totals.ns[1]/1e6,
+                (unsigned long long)totals.calls[2],totals.ns[2]/1e6,
+                (unsigned long long)totals.calls[3],totals.ns[3]/1e6);
+            const auto print_copy_site = [](const CopyWait& site) {
+                if (!site.calls) return;
+                std::string_view file = site.caller.line() ? site.caller.file_name() : "other";
+                if (const auto separator = file.find_last_of("/\\"); separator != file.npos)
+                    file.remove_prefix(separator + 1);
+                std::printf("TLOU recorder wait site (5 s): %.*s:%u calls=%llu total-ms=%.2f "
+                            "publish-ms=%.2f sequence-ms=%.2f\n",
+                            static_cast<int>(file.size()), file.data(),
+                            static_cast<unsigned>(site.caller.line()),
+                            static_cast<unsigned long long>(site.calls), site.ns / 1e6,
+                            site.publish_ns / 1e6, (site.ns - site.publish_ns) / 1e6);
+            };
+            for (const auto& site : totals.copy_sites) print_copy_site(site);
+            print_copy_site(totals.other_copies);
+            totals = {.last = now};
+        }
+        return;
+    }
     static std::mutex mutex;
     static std::map<std::pair<const void*, int>, std::pair<u64, u64>> waits;
     static auto last = std::chrono::steady_clock::now();
-    const auto now = std::chrono::steady_clock::now();
     std::scoped_lock lock{mutex};
     auto& entry = waits[{g_wait_owner, kind}];
     ++entry.first;
-    entry.second += u64(std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
+    entry.second += OrderNs(now - start);
     if (now - last < std::chrono::seconds{5}) {
         return;
     }
@@ -294,7 +356,7 @@ void Scheduler::WaitDeferredSignals() {
                                   Gow3Copy::Enabled(),
                                   [] { Gow3Copy::WaitAsync(); });
     if (OrderWaitStatsEnabled()) {
-        NoteOrderWait(0, start);
+        NoteOrderWait(0, start, OrderClock::now());
     }
 }
 
@@ -307,29 +369,36 @@ void Scheduler::WaitGuestOrder(const GuestOrder& order) {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
-    while (!met()) {
-        KickRecording(true);
-        Gow3Copy::WaitAsync();
-        std::this_thread::yield();
-    }
+    // The order is a captured pair of sequences, not an instruction to
+    // drain all uploads submitted after this fence. The same sequence-based
+    // primitives already used by WaitHostCopies/WaitDeferredSignals keep
+    // the necessary release/acquire ordering and help the pool when disabled.
+    KickRecording(true);
+    Detail::WaitForHostCopySequence(host_copies_done, order.host_copies);
+    Detail::WaitForDeferredSignal(*deferred_signals_done, order.deferred_signals,
+                                  Gow3Copy::Enabled(),
+                                  [] { Gow3Copy::WaitAsync(); });
     if (OrderWaitStatsEnabled()) {
-        NoteOrderWait(3, start);
+        NoteOrderWait(3, start, OrderClock::now());
     }
 }
 
-void Scheduler::WaitHostCopies() {
+void Scheduler::WaitHostCopies(std::source_location caller) {
     guest_write_epoch.fetch_add(1, std::memory_order_relaxed);
     if (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
-        Gow3Stats::WaitTimer timer{Gow3Stats::host_copies_wait_ns};
         Gow3Stats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
-        const auto start = std::chrono::steady_clock::now();
+        const bool profile = OrderWaitStatsEnabled();
+        const auto start = OrderClock::now();
         KickRecording(true);
+        const auto published = profile ? OrderClock::now() : start;
         // A short spin keeps uncontended completions fast. For longer waits,
         // park until the recorder publishes the required sequence instead of
         // scheduling this thread repeatedly while game workers need CPU time.
         Detail::WaitForHostCopySequence(host_copies_done, host_copies_issued);
-        if (OrderWaitStatsEnabled()) {
-            NoteOrderWait(1, start);
+        const auto now = OrderClock::now();
+        Gow3Stats::host_copies_wait_ns.fetch_add(OrderNs(now - start), std::memory_order_relaxed);
+        if (profile) {
+            NoteOrderWait(1, start, now, caller, OrderNs(published - start));
         }
     }
     // gow3 20 Oct 2026 (idle CPU): nothing on the copy threads and nothing batched by this
@@ -346,7 +415,7 @@ void Scheduler::WaitHostCopies() {
     const auto start = std::chrono::steady_clock::now();
     Gow3Copy::WaitAsync();
     if (OrderWaitStatsEnabled()) {
-        NoteOrderWait(2, start);
+        NoteOrderWait(2, start, OrderClock::now());
     }
 }
 
@@ -371,6 +440,13 @@ void Scheduler::KickRecording(bool force) {
         }
         if (!record_chunk->Empty()) {
             recorder_queue.push_back(std::move(record_chunk));
+            // The producer already owns the recycler lock. Take an available
+            // chunk here instead of racing the recorder for the lock again
+            // after every small publication.
+            if (!free_chunks.empty()) {
+                record_chunk = std::move(free_chunks.back());
+                free_chunks.pop_back();
+            }
         }
         wake = recorder_sleeping;
         queued_chunks.store(recorder_queue.size(), std::memory_order_release);
@@ -439,24 +515,28 @@ void Scheduler::RecorderThread(std::stop_token stoken) {
             queued_chunks.store(recorder_queue.size(), std::memory_order_release);
             recorder_busy = true;
         }
-        // current_cmdbuf only changes after SyncRecording(), which waits for this thread.
-        // Counts are read from a fully published chunk; no per-host-copy
-        // atomics or clock reads are added to the critical producer path.
-        const u32 host_items = chunk->HostCopyItems();
-        const u32 host_groups = chunk->HostCopyGroups();
-        chunk->Execute(current_cmdbuf);
-        if (host_items) {
-            recorder_host_copy_items.fetch_add(host_items, std::memory_order_relaxed);
-            recorder_host_copy_groups.fetch_add(host_groups, std::memory_order_relaxed);
-        }
-        {
+        // Recycle the finished chunk and claim the next already-published
+        // chunk under the SAME lock. Busy stays true until the FIFO is empty,
+        // so SyncRecording cannot observe a false idle between chunks.
+        do {
+            const u32 host_items = chunk->HostCopyItems();
+            const u32 host_groups = chunk->HostCopyGroups();
+            chunk->Execute(current_cmdbuf);
+            if (host_items) {
+                recorder_host_copy_items.fetch_add(host_items, std::memory_order_relaxed);
+                recorder_host_copy_groups.fetch_add(host_groups, std::memory_order_relaxed);
+            }
             std::scoped_lock lk{recorder_mutex};
             free_chunks.push_back(std::move(chunk));
-            recorder_busy = false;
             if (recorder_queue.empty()) {
+                recorder_busy = false;
                 recorder_idle_cv.notify_all();
+            } else {
+                chunk = std::move(recorder_queue.front());
+                recorder_queue.pop_front();
+                queued_chunks.store(recorder_queue.size(), std::memory_order_release);
             }
-        }
+        } while (chunk);
     }
 }
 
@@ -667,16 +747,111 @@ void Scheduler::PopPendingOperations() {
         return;
     }
     if (!work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
+#ifdef __ANDROID__
+        // Neither Android ICD can complete the current unsubmitted tick.
+        if(pending_ops.front().gpu_tick>=CurrentTick())return;
+#endif
         if ((++pending_polls & 31) != 0 && !Gow3Toggle::Disabled(Gow3Toggle::PendingPollLimit)) {
             return;
         }
-        work_semaphore.Refresh();
+        work_semaphore.RefreshPoll();
     }
     while (!pending_ops.empty() && work_semaphore.IsFree(pending_ops.front().gpu_tick)) {
         pending_ops.front().callback();
         pending_ops.pop();
         num_pending_ops.fetch_sub(1, std::memory_order_release);
     }
+}
+
+void Scheduler::InitDriverProbe() {
+#ifdef __ANDROID__
+    const char* env=std::getenv("TLOU_DRIVER_WAIT_PROFILE");
+    driver_probe_enabled=count_lock_waits && env && env[0]=='1';
+    if(!driver_probe_enabled)return;
+    const auto physical=instance.GetPhysicalDevice();
+    const auto features=physical.getFeatures2<vk::PhysicalDeviceFeatures2,vk::PhysicalDeviceVulkan12Features>();
+    const auto families=physical.getQueueFamilyProperties();
+    const auto family=instance.GetGraphicsQueueFamilyIndex();
+    const auto valid=family<families.size()?families[family].timestampValidBits:0;
+    driver_probe_period=physical.getProperties().limits.timestampPeriod;
+    if(!valid || !features.get<vk::PhysicalDeviceVulkan12Features>().hostQueryReset ||
+       driver_probe_period<=0.0) {
+        std::printf("TLOU queue timestamps unavailable; reporting CPU submit costs only\n");
+        return;
+    }
+    driver_probe_mask=valid>=64?~u64{0}:((u64{1}<<valid)-1);
+    auto [result,pool]=instance.GetDevice().createQueryPoolUnique({
+        .queryType=vk::QueryType::eTimestamp,.queryCount=DriverProbeSlots*2});
+    if(result!=vk::Result::eSuccess)return;
+    driver_probe_pool=std::move(pool);
+    instance.GetDevice().resetQueryPool(*driver_probe_pool,0,DriverProbeSlots*2);
+    std::printf("TLOU draw queue timestamps: 4/64 submissions, no query waits, period=%.3fns\n",driver_probe_period);
+#endif
+}
+
+void Scheduler::BeginDriverProbe() {
+    driver_probe_active=false;
+    if(!driver_probe_pool || (CurrentTick() & 63u)>=4)return;
+    if(driver_probe_write-driver_probe_read>=DriverProbeSlots) {
+        ++driver_probe_drops;
+        return;
+    }
+    const u32 query=u32(driver_probe_write%DriverProbeSlots)*2;
+    current_cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe,*driver_probe_pool,query);
+    driver_probe_active=true;
+}
+
+void Scheduler::EndDriverProbe(u64 tick) {
+    if(!driver_probe_active)return;
+    const u32 slot=u32(driver_probe_write%DriverProbeSlots);
+    current_cmdbuf.writeTimestamp2(vk::PipelineStageFlagBits2::eBottomOfPipe,*driver_probe_pool,slot*2+1);
+    driver_probe_ticks[slot]=tick;
+    ++driver_probe_write;
+    driver_probe_active=false;
+}
+
+void Scheduler::CollectDriverProbe(u64 tick,u64 submit_ns) {
+    if(!driver_probe_enabled)return;
+    ++driver_probe_submits;
+    driver_probe_submit_ns+=submit_ns;
+    if(work_semaphore.KnownGpuTick()>=tick)++driver_probe_empty;
+    if((tick&7u)!=0)return;
+    while(driver_probe_pool && driver_probe_read<driver_probe_write) {
+        const u32 slot=u32(driver_probe_read%DriverProbeSlots);
+        const u64 sample_tick=driver_probe_ticks[slot];
+        if(!work_semaphore.IsFree(sample_tick))break;
+        std::array<u64,2> stamp{};
+        const auto result=instance.GetDevice().getQueryPoolResults(
+            *driver_probe_pool,slot*2,2,sizeof(stamp),stamp.data(),sizeof(u64),
+            vk::QueryResultFlagBits::e64);
+        if(result!=vk::Result::eSuccess)break;
+        driver_probe_gpu_ns+=double((stamp[1]-stamp[0])&driver_probe_mask)*driver_probe_period;
+        ++driver_probe_samples;
+        if(driver_probe_prev_tick && driver_probe_prev_tick+1==sample_tick) {
+            const u64 gap=(stamp[0]-driver_probe_prev_end)&driver_probe_mask;
+            if(gap<=driver_probe_mask/2)driver_probe_gap_ns+=double(gap)*driver_probe_period;
+            else driver_probe_overlap_ns+=double((driver_probe_prev_end-stamp[0])&driver_probe_mask)*driver_probe_period;
+            ++driver_probe_gap_count;
+        }
+        driver_probe_prev_tick=sample_tick;
+        driver_probe_prev_end=stamp[1];
+        instance.GetDevice().resetQueryPool(*driver_probe_pool,slot*2,2);
+        ++driver_probe_read;
+    }
+    const auto now=std::chrono::steady_clock::now();
+    if(now-driver_probe_report<std::chrono::seconds(5))return;
+    std::printf("TLOU draw queue (5 s): submits=%llu vkQueueSubmit-ms=%.2f completed-at-return=%llu "
+                "timestamp-samples=%llu sampled-span-ms=%.3f adjacent-pairs=%llu "
+                "adjacent-gap-ms=%.3f overlap-ms=%.3f dropped=%llu (not hardware busy)\n",
+                (unsigned long long)driver_probe_submits,driver_probe_submit_ns/1e6,
+                (unsigned long long)driver_probe_empty,(unsigned long long)driver_probe_samples,
+                driver_probe_gpu_ns/1e6,(unsigned long long)driver_probe_gap_count,
+                driver_probe_gap_ns/1e6,driver_probe_overlap_ns/1e6,(unsigned long long)driver_probe_drops);
+    driver_probe_submits=driver_probe_submit_ns=driver_probe_empty=driver_probe_samples=0;
+    driver_probe_gap_count=driver_probe_drops=0;
+    driver_probe_gpu_ns=driver_probe_gap_ns=driver_probe_overlap_ns=0;
+    driver_probe_report=now;
+    WaitDiagnostics::Report();
 }
 
 void Scheduler::AllocateWorkerCommandBuffers() {
@@ -686,6 +861,7 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
     current_cmdbuf = command_pool.Commit();
     Check(current_cmdbuf.begin(begin_info));
+    BeginDriverProbe();
     ++record_serial; // gow3: a new command buffer binds nothing (RecordSerial)
 
     // Invalidate dynamic state so it gets applied to the new command buffer.
@@ -761,6 +937,7 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
                                        vk::PipelineStageFlagBits::eHost, {}, to_host, {}, {});
 #pragma pop_macro("MemoryBarrier")
     }
+    EndDriverProbe(signal_value);
     Check(current_cmdbuf.end());
 
     const vk::Semaphore timeline = work_semaphore.Handle();
@@ -809,10 +986,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     // NVIDIA driver, kernel calls), with the images registered since the previous slow one.
     const auto submit_start = std::chrono::steady_clock::now();
     auto submit_result = instance.GetGraphicsQueue().submit(submit_info, info.fence);
-    if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                                   submit_start)
-                              .count();
-        ms > 8.0) {
+    const auto submit_end=std::chrono::steady_clock::now();
+    const u64 driver_submit_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(submit_end-submit_start).count();
+    if (const double ms=driver_submit_ns/1e6; ms > 8.0) {
         static u64 last_images = 0;
         const u64 images = Gow3Stats::images_registered.load(std::memory_order_relaxed);
         std::printf("Slow submit: %.1f ms in the driver (%u wait semaphores, %u signal); %llu images "
@@ -824,7 +1000,18 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     if (submit_result==vk::Result::eErrorDeviceLost) { ReportCheckpoints(); DumpDeviceFault(instance); }
     ASSERT_MSG(submit_result != vk::Result::eErrorDeviceLost, "Device lost during submit");
 
+#ifdef __ANDROID__
+    // A newly submitted tick is normally not yet complete (0 completed at
+    // return in logs 27/28). ResourcePool queries on actual reuse pressure;
+    // pending operations poll below. Keep timestamp collection refreshed.
+    if (driver_probe_enabled && (signal_value & 7u) == 0)
+        work_semaphore.Refresh();
+    else
+        work_semaphore.NoteAvoidedRefresh();
+#else
     work_semaphore.Refresh();
+#endif
+    CollectDriverProbe(signal_value,driver_submit_ns);
     AllocateWorkerCommandBuffers();
 
     // Apply pending operations

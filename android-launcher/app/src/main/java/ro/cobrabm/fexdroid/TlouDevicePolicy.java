@@ -26,6 +26,23 @@ final class TlouDevicePolicy {
         boolean turnip = !path.isEmpty() &&
             (path.endsWith("libvulkan_freedreno.so") || name.contains("turnip"));
         if (!turnip) return "not-turnip-driver";
+        // A6xx/Turnip: forcing this compositor UBWC hint produced visible
+        // scanlines through gameplay AND the Android HUD on Adreno 640.
+        // Do not honor a persisted "on" selection on this GPU generation.
+        if (gpu.matches(".*adreno[^0-9]*6[0-9]{2}([^0-9]|$).*")) {
+            final String feature="enable_tp_ubwc_flag_hint=";
+            String existing=env.get("FD_DEV_FEATURES");
+            if(existing==null || existing.isEmpty()) {
+                env.put("FD_DEV_FEATURES", feature+"0");
+            } else if(existing.contains(feature)) {
+                env.put("FD_DEV_FEATURES", existing.replaceAll(
+                    "enable_tp_ubwc_flag_hint=[^,:;\\s]+", feature+"0"));
+            } else {
+                // Preserve unrelated Mesa overrides.
+                env.put("FD_DEV_FEATURES", existing+",enable_tp_ubwc_flag_hint=0");
+            }
+            return "a6xx-ubwc-off";
+        }
         if ("off".equals(mode)) return "disabled";
         boolean adreno740 = gpu.contains("adreno") && gpu.matches(".*740([^0-9]|$).*");
         if (!"on".equals(mode) && !adreno740) return "auto-not-adreno740";
@@ -70,40 +87,64 @@ final class TlouDevicePolicy {
         return "fixed-1280x720";
     }
 
-    static boolean isEightGiBClass(long totalMemBytes) {
-        // 8 GB Android devices typically report 7.2-8.0 GiB physical RAM.
-        // Fail open on missing information; never alter 12/16 GiB devices.
-        return totalMemBytes > 4L * GIB && totalMemBytes <= 9L * GIB;
+    /** A6xx/A7xx performance tier: never enable on Adreno 8xx/Oryon.
+     * This is separate from RAM and A6xx compatibility policies. */
+    static String configureCortexPerformance(Map<String,String> env, String renderer) {
+        String gpu=renderer==null?"":renderer.toLowerCase(Locale.ROOT);
+        if (!gpu.matches(".*adreno[^0-9]*[67][0-9]{2}([^0-9]|$).*") ||
+                "1".equals(env.get("TLOU_AOT_SPLIT_PRIME"))) return "unchanged";
+        env.put("TLOU_AOT_CORTEX_RENDER","1");
+        env.put("TLOU_WARMUP_LIMITED","1");
+        return "shared-fast-cores; bounded-warmup";
     }
 
-    /** Reserve less *actual* GPU memory while leaving the virtual PS4 pool unchanged. */
-    static String configureMemory(Map<String,String> env, long totalMemBytes) {
+    static boolean isEightGiBClass(long totalMemBytes) {
+        // Physical 8 GiB phones usually expose 7.2-8.0 GiB to Android.
+        // Excludes 12/16 GiB devices of every GPU generation.
+        return totalMemBytes >= 7L * GIB && totalMemBytes <= 9L * GIB;
+    }
+
+    static boolean isAdreno6xx(String renderer) {
+        String gpu=renderer==null?"":renderer.toLowerCase(Locale.ROOT);
+        return gpu.matches(".*adreno[^0-9]*6[0-9]{2}([^0-9]|$).*");
+    }
+
+    /**
+     * Crash compatibility is GPU-specific, not dependent on available RAM:
+     * Turnip A6xx needs smaller sparse virtual reservations, and must never
+     * submit bindings on a graphics queue lacking VK_QUEUE_SPARSE_BINDING_BIT.
+     * The renderer itself detects that unsupported Vulkan capability.
+     */
+    static String configureA6xxCompatibility(Map<String,String> env, String renderer) {
+        if(!isAdreno6xx(renderer))return "unchanged";
+        env.put("GOW3_ARENA_PAGE_MB","512");
+        env.put("GOW3_RESIDENCY_CHUNKS","0");
+        return "a6xx-crash-compat";
+    }
+
+    /** Tighten real GPU allocation/retention exclusively on ALL 8 GiB phones. */
+    static String configureMemory(Map<String,String> env,long totalMemBytes) {
         return configureMemory(env,totalMemBytes,"");
     }
-    static String configureMemory(Map<String,String> env, long totalMemBytes,
-                                  String eglRenderer) {
-        if (!isEightGiBClass(totalMemBytes)) return "normal";
-        // Standard 8 GB profile: no guest memory contract changes.
-        env.put("GOW3_STREAM_MB", "384");
-        env.put("GOW3_STAGING_KEEP_MB", "128");
-        env.put("GOW3_STAGING_KEEP_VRAM_MB", "16");
-        env.put("GOW3_STAGING_LARGE_MB", "64");
-        env.put("GOW3_RESIDENCY_CHUNKS", "0");
-        // K20 Pro/Adreno 640: log 2026-11-18 03:16 reports
-        // VK_ERROR_OUT_OF_DEVICE_MEMORY during world-core bootstrap.
-        // The Turnip heap is shared with system RAM (5625 MiB reported).
-        // Shrink speculative/pinned GPU allocations, NOT guest PS4 memory,
-        // readbacks, Vulkan synchronization or patch compilation.
-        final String gpu=eglRenderer==null?"":eglRenderer.toLowerCase(Locale.ROOT);
-        final boolean a6xx=gpu.matches(".*adreno[^0-9]*6[0-9]{2}([^0-9]|$).*");
-        if(a6xx) {
-            env.put("GOW3_STREAM_MB","256");
-            env.put("GOW3_STAGING_KEEP_MB","64");
-            env.put("GOW3_STAGING_KEEP_VRAM_MB","0");
-            env.put("GOW3_STAGING_LARGE_MB","0");
-            env.put("GOW3_STAGING_PREWARM_BLOCKS","2");
-            return "8gb-a6xx-low-memory";
-        }
-        return "8gb-balanced";
+    static String configureMemory(Map<String,String> env,long totalMemBytes,String renderer) {
+        if(!isEightGiBClass(totalMemBytes))return "normal";
+        // Apply equally to A6xx, A7xx, A8xx and other GPUs at 8 GiB.
+        // No reduction of the guest PS4 direct-memory pool.
+        env.put("GOW3_STREAM_MB","128");
+        env.put("GOW3_STAGING_KEEP_MB","32");
+        env.put("GOW3_STAGING_KEEP_VRAM_MB","0");
+        env.put("GOW3_STAGING_LARGE_MB","0");
+        env.put("GOW3_STAGING_PREWARM_BLOCKS","1");
+        env.put("GOW3_RESIDENCY_CHUNKS","0");
+        env.put("GOW3_GC_HEADROOM_MB","384");
+        env.put("GOW3_GC_LOW_RAM_EARLY","1");
+        env.put("GOW3_ARENA_RECLAIM_AGE_S","12");
+        env.put("GOW3_STAGING_IDLE_FRAMES","90");
+        env.put("GOW3_STAGING_IDLE_LIMIT_MB","32");
+        // Used only if the physical driver cannot use sparse Vulkan binding.
+        // The dense buffer manager safely merges arbitrary pages.
+        env.put("GOW3_DENSE_ARENA_PAGE_MB","16");
+        env.put("GOW3_ARENA_LIMIT_MB","768");
+        return "8gb-low-memory";
     }
 }
