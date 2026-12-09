@@ -1,0 +1,56 @@
+# Subject: test: RuntimeAotCatalogTest follows the fork's v5-odin3 catalog
+diff --git a/android-launcher/app/src/test/java/ro/cobrabm/fexdroid/RuntimeAotCatalogTest.java b/android-launcher/app/src/test/java/ro/cobrabm/fexdroid/RuntimeAotCatalogTest.java
+index ffb6cd29..b094f985 100644
+--- a/android-launcher/app/src/test/java/ro/cobrabm/fexdroid/RuntimeAotCatalogTest.java
++++ b/android-launcher/app/src/test/java/ro/cobrabm/fexdroid/RuntimeAotCatalogTest.java
+@@ -14,12 +14,12 @@ import static org.junit.Assert.*;
+ public class RuntimeAotCatalogTest {
+     private JSONObject catalog(String version) throws Exception {
+         final boolean v100="1.00".equals(version);
+-        final String profile=v100?"tlou-100-variants-v1":"tlou-111-variants-v5";
++        final String profile=v100?"tlou-100-variants-v1":RuntimeAot.PROFILE_111;
+         JSONArray groups=new JSONArray();
+         if(v100)for(String base:new String[]{
+             "base_null_component_transforms","base_static_ray_hit_submesh_bounds",
+             "base_frame_timeout","base_job_sleep"})groups.put(base);
+-        for(String resolution:new String[]{"720","540","360"})
++        for(String resolution:v100?new String[]{"720","540","360"}:RuntimeAot.RESOLUTIONS)
+             groups.put("resolution_"+resolution);
+         for(String effect:new String[]{"ssao","motion_blur","depth_of_field",
+                 "bloom","sunlight_shadows","subsurface"})
+@@ -130,20 +130,21 @@ public class RuntimeAotCatalogTest {
+         assertTrue(RuntimeAot.hasRequiredRegional111Entries(new JSONObject(),catalog("1.11")));
+     }
+ 
+-    @Test public void acceptsOnlyExactRetiredV6Superset() throws Exception {
+-        JSONObject bank=catalog("1.11");
+-        bank.put("native_patch_profile","tlou-111-variants-v6");
+-        JSONObject variants=bank.getJSONObject("variant_catalog");
+-        variants.put("profile","tlou-111-variants-v6");
+-        JSONArray groups=variants.getJSONArray("groups");
+-        assertFalse(RuntimeAot.hasCompleteVariantCatalog(bank));
+-        groups.put("effect_sun_shadow_quality");
+-        assertTrue(RuntimeAot.hasCompleteVariantCatalog(bank));
+-        groups.put("unknown_effect");
+-        assertFalse(RuntimeAot.hasCompleteVariantCatalog(bank));
+-        groups.remove(groups.length()-1);
+-        groups.remove(0);
+-        assertFalse(RuntimeAot.hasCompleteVariantCatalog(bank));
++    /** Odin 3 fork: upstream banks lack 900p/828p, so they are rebuilt once, never booted. */
++    @Test public void rejectsUpstreamBanksWithout900And828() throws Exception {
++        for(String upstream:new String[]{"tlou-111-variants-v5","tlou-111-variants-v6"}) {
++            JSONObject bank=catalog("1.11");
++            bank.put("native_patch_profile",upstream);
++            bank.getJSONObject("variant_catalog").put("profile",upstream);
++            assertFalse(RuntimeAot.hasCompleteVariantCatalog(bank));
++        }
++        JSONObject missing=catalog("1.11");
++        JSONArray groups=missing.getJSONObject("variant_catalog").getJSONArray("groups");
++        groups.remove(0); // resolution_900
++        assertFalse(RuntimeAot.hasCompleteVariantCatalog(missing));
++        JSONObject extra=catalog("1.11");
++        extra.getJSONObject("variant_catalog").getJSONArray("groups").put("unknown_effect");
++        assertFalse(RuntimeAot.hasCompleteVariantCatalog(extra));
+     }
+ 
+     @Test public void keepsAll111VariantContract() throws Exception {
